@@ -21,6 +21,8 @@ os jogadores entram com um convite, sem conta e sem servidor para alugar.
    Para abrir mesmo assim, clique em "Mais informações" e em "Executar assim mesmo".
 
 Todos na mesa precisam da mesma versão. O número aparece em Configurações, Sobre.
+As salas de uma versão anterior são convertidas ao abrir, e o programa guarda uma cópia antes.
+Veja o que mudou nas [novidades](docs/novidades.md).
 
 Para conferir se o arquivo chegou inteiro, compare o resultado deste comando com o SHA-256 da
 página de versões:

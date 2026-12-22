@@ -90,7 +90,13 @@ jobs:
           # Fim de linha do Linux, para `sha256sum` conseguir conferir.
           "$soma  moonlight-rpg.exe`n" | Set-Content pronto/moonlight-rpg.exe.sha256 -NoNewline
           $anterior = git tag --list 'v*' --sort=-v:refname --merged HEAD | Select-Object -First 1
-          $mudancas = if ($anterior) {
+          $serie = '${{ steps.versao.outputs.versao }}' -replace '\.\d+$'
+          # A primeira de cada série traz o texto de docs/novidades.md; as outras, os commits.
+          $texto = Get-Content docs/novidades.md -Raw -Encoding utf8
+          $trecho = [regex]::Match($texto, "(?ms)^## $([regex]::Escape($serie))\r?\n(.*?)(?=^## |\z)")
+          $mudancas = if ($trecho.Success -and $anterior -notlike "v$serie.*") {
+            $trecho.Groups[1].Value.Trim()
+          } elseif ($anterior) {
             git log --no-merges --format='- %s' "$anterior..HEAD"
           } else {
             '- Primeira versão publicada.'
