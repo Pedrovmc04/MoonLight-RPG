@@ -32,12 +32,8 @@ const SRD_CREDIT: &str = "This work includes material from the System Reference 
 const THUMB: egui::Vec2 = egui::Vec2::new(152.0, 92.0);
 const SWATCH: f32 = 28.0;
 
-pub fn show(ui: &mut Ui, t: &Tokens, settings: &mut Settings) {
-    show_with(ui, t, settings, |_| {});
-}
-
-/// Com um espaço antes de “Sobre” para o que só vale dentro de uma sala.
-pub fn show_with(ui: &mut Ui, t: &Tokens, settings: &mut Settings, extra: impl FnOnce(&mut Ui)) {
+/// `extra` entra antes de “Sobre”: os arquivos e o que só vale dentro de uma sala.
+pub fn show(ui: &mut Ui, t: &Tokens, settings: &mut Settings, extra: impl FnOnce(&mut Ui)) {
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.set_max_width(COLUMN.min(ui.available_width()));
         ui.label(title("Configurações"));

@@ -58,15 +58,31 @@ alcançam, para paredes e portas secretas, e para quem está fora de vista. Toke
 O mestre vê todos os sussurros, porque a conversa fica guardada no computador dele.
 O convite dá acesso à sala e contém endereços de rede do mestre: envie só a quem vai jogar.
 
-## Onde ficam os dados
+## Onde ficam os seus arquivos
 
-Em `%APPDATA%\MoonLight-RPG\data`: `rooms\*.mlroom` (um arquivo SQLite por sala),
-`settings.json` e `identity.key`, que identifica você como jogador. Não envie esses
-arquivos a ninguém: o da sala também guarda a chave que dá endereço a ela.
+O que você cria fica em `Documentos\MoonLight-RPG`, com o nome que você deu:
 
-- `rooms\copias`: a sala como era, antes de o programa mudar o formato do arquivo.
-- `fichas`: as de "Minhas fichas", uma por arquivo.
-- `modelos`: os modelos de ficha que você criou ou importou.
+- `Mesas`: uma sala por arquivo `.mlroom`, com tudo dentro.
+- `Mesas\Cópias de segurança`: a sala como era, antes de o programa mudar o formato dela.
+- `Fichas`: as de "Minhas fichas", uma por arquivo. O arquivo muda de nome junto com a ficha.
+- `Modelos`: os modelos de ficha que você criou ou importou.
+- `Exportações`: a pasta sugerida para salvar cópias.
+
+Em Configurações, Arquivos, você vê a pasta, abre ou muda de lugar. Ao mudar, o programa copia
+tudo, confere e só então passa a usar a pasta nova. A antiga fica onde estava.
+
+Na primeira vez, o programa copia para lá o que a versão anterior guardava em
+`%APPDATA%\MoonLight-RPG\data`. Os originais não são apagados. A versão anterior continua
+usando a pasta antiga: o que você mudar nela depois não passa para a nova.
+
+Se Documentos estiver no OneDrive, saia da sala e espere o OneDrive terminar antes de abri-la
+em outro computador. Se dois computadores mudarem a mesma sala, o OneDrive guarda duas cópias,
+e a tela inicial avisa.
+
+As preferências e o `identity.key`, que identifica você como jogador, continuam em
+`%APPDATA%\MoonLight-RPG\data`. Não envie esse arquivo nem o de uma sala a ninguém: o da sala
+também guarda a chave que dá endereço a ela. Para passar uma sala adiante, use "Salvar cópia da
+sala" e entregue só a quem vai mestrar.
 
 ## Modelos de ficha
 
@@ -83,5 +99,5 @@ O modelo é um arquivo JSON e não executa código. Para quem quiser editar à m
   e os `id` de outros campos. Só isso; um modelo não executa código.
 - `painel` diz o que aparece no painel do mestre.
 
-`moonlight-rpg.exe --data-dir <pasta>` usa outra pasta. Serve para testar com dois
+`moonlight-rpg.exe --data-dir <pasta>` usa outra pasta para tudo. Serve para testar com dois
 jogadores no mesmo computador.

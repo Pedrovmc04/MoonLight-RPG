@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
+    folders,
     sheet::{
         Change, MAX_SHEET_BYTES, Row, Sheet, SheetError, SheetId, Value,
         template::{MAX_BYTES, Template, TemplateError},
@@ -27,7 +28,7 @@ pub const MAX_CHANGES: usize = 2000;
 
 #[derive(Debug, Error)]
 pub enum LibraryError {
-    #[error("Falha ao guardar a ficha: {0}")]
+    #[error("A ficha não foi salva. {}", folders::explain(.0))]
     Io(#[from] io::Error),
     #[error("Este arquivo de ficha está danificado.")]
     Damaged,
@@ -83,6 +84,8 @@ pub struct LocalSheet {
     pub draft: Option<Draft>,
     pub updated: i64,
     path: PathBuf,
+    /// O disco recusou a última mudança; ela está só na memória.
+    unsaved: bool,
 }
 
 impl LocalSheet {
@@ -96,6 +99,11 @@ impl LocalSheet {
         sheet
     }
 
+    /// A mesma ficha tem a mesma sala e o mesmo número, seja qual for o arquivo.
+    fn key(&self) -> Key {
+        (self.origin.as_ref().map(|o| o.host), self.sheet.id)
+    }
+
     pub fn id(&self) -> SheetId {
         self.sheet.id
     }
@@ -104,7 +112,32 @@ impl LocalSheet {
         self.origin.as_ref().is_some_and(|o| o.host == *host)
     }
 
-    fn save(&self) -> Result<()> {
+    /// Grava, e o arquivo acompanha o nome da ficha. O antigo só sai depois.
+    fn save(&mut self) -> Result<()> {
+        self.unsaved = true;
+        let bytes = self.bytes()?;
+        let name = self.shown().name;
+        if folders::is_named(&self.path, &name) {
+            if let Some(dir) = self.path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            folders::write(&self.path, &bytes)?;
+        } else {
+            let dir = self.path.parent().unwrap_or(Path::new("."));
+            let new = folders::reserve(dir, &name, "json")?;
+            if let Err(e) = folders::write(&new, &bytes) {
+                let _ = fs::remove_file(new);
+                return Err(e.into());
+            }
+            let old = std::mem::replace(&mut self.path, new);
+            // Se não sair agora, vira uma cópia velha, e a mais nova é a que vale.
+            let _ = fs::remove_file(old);
+        }
+        self.unsaved = false;
+        Ok(())
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>> {
         let file = File {
             format: FORMAT,
             sheet: self.sheet.clone(),
@@ -113,14 +146,7 @@ impl LocalSheet {
             draft: self.draft.clone(),
             updated: self.updated,
         };
-        let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::from)?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let temp = self.path.with_extension("tmp");
-        fs::write(&temp, bytes)?;
-        fs::rename(temp, &self.path)?;
-        Ok(())
+        Ok(serde_json::to_vec_pretty(&file).map_err(io::Error::from)?)
     }
 
     /// Edição fora da sala. Ficha sem sala muda direto; ligada a uma, vira proposta.
@@ -146,9 +172,9 @@ impl LocalSheet {
             }
         }
         next.updated = now_ms();
-        next.save()?;
         *self = next;
-        Ok(())
+        // Se o disco recusar, a mudança continua aqui e é gravada na próxima chance.
+        self.save()
     }
 }
 
@@ -214,6 +240,8 @@ pub struct Library {
     pub problems: Vec<String>,
 }
 
+type Key = (Option<[u8; 32]>, SheetId);
+
 impl Library {
     pub fn load(dir: &Path) -> Self {
         let mut library = Self {
@@ -241,18 +269,89 @@ impl Library {
                 }
             }
         }
+        library.drop_twins();
         library.sort();
         library
+    }
+
+    /// Dois arquivos da mesma ficha, como os que o OneDrive cria em um conflito: vale o mais
+    /// novo, e os dois ficam na pasta.
+    fn drop_twins(&mut self) {
+        self.sheets.sort_by_key(|s| std::cmp::Reverse(s.updated));
+        let mut kept: Vec<LocalSheet> = Vec::new();
+        for sheet in self.sheets.drain(..) {
+            match kept.iter().find(|k| k.key() == sheet.key()) {
+                Some(newer) => self.problems.push(format!(
+                    "Há dois arquivos da mesma ficha. O programa usa o mais novo, “{}”, e não mexe em “{}”.",
+                    file_name(&newer.path),
+                    file_name(&sheet.path)
+                )),
+                None => kept.push(sheet),
+            }
+        }
+        self.sheets = kept;
+    }
+
+    /// Tenta de novo o que o disco recusou. Devolve o primeiro erro.
+    pub fn flush(&mut self) -> Result<()> {
+        let mut done = Ok(());
+        for sheet in self.sheets.iter_mut().filter(|s| s.unsaved) {
+            let saved = sheet.save();
+            done = done.and(saved);
+        }
+        done
+    }
+
+    /// Última chance ao fechar: guarda em outra pasta o que não entrou nesta. Na próxima
+    /// abertura, volta como a versão mais nova da ficha.
+    pub fn rescue(&self, dir: &Path) -> Result<()> {
+        for sheet in self.sheets.iter().filter(|s| s.unsaved) {
+            fs::create_dir_all(dir)?;
+            let name = format!("resgate-{:016x}-{}.json", sheet.sheet.id.0, now_ms());
+            folders::write(&dir.join(name), &sheet.bytes()?)?;
+        }
+        Ok(())
+    }
+
+    /// Passa a usar outra pasta, que já recebeu os arquivos. O que só estava na memória vai
+    /// junto.
+    pub fn move_to(&mut self, dir: &Path) -> Result<()> {
+        let mut next = Self::load(dir);
+        let mut alone = Vec::new();
+        for old in self.sheets.drain(..).filter(|s| s.unsaved) {
+            match next.sheets.iter_mut().find(|s| s.key() == old.key()) {
+                Some(same) => {
+                    let path = std::mem::take(&mut same.path);
+                    *same = LocalSheet { path, ..old };
+                }
+                None => alone.push(old),
+            }
+        }
+        *self = next;
+        self.sort();
+        let mut done = self.flush();
+        for sheet in alone {
+            done = done.and(self.add(sheet));
+        }
+        done
     }
 
     fn sort(&mut self) {
         self.sheets.sort_by_key(|s| s.shown().name.to_lowercase());
     }
 
-    /// O nome do arquivo inclui a sala: um mestre nunca alcança a ficha de outra mesa.
-    fn path(&self, host: Option<&[u8; 32]>, id: SheetId) -> PathBuf {
-        let place = host.map_or("minha".into(), |h| data_encoding::HEXLOWER.encode(&h[..16]));
-        self.dir.join(format!("{place}-{:016x}.json", id.0))
+    /// Ficha com arquivo novo. O nome vem de outra pessoa às vezes: nunca toma o lugar de um
+    /// arquivo que já existe.
+    fn add(&mut self, mut local: LocalSheet) -> Result<()> {
+        let path = folders::reserve(&self.dir, &local.shown().name, "json")?;
+        local.path.clone_from(&path);
+        if let Err(e) = local.save() {
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        self.sheets.push(local);
+        self.sort();
+        Ok(())
     }
 
     /// Ficha nova, sem sala.
@@ -265,11 +364,10 @@ impl Library {
             origin: None,
             draft: None,
             updated: now_ms(),
-            path: self.path(None, id),
+            path: PathBuf::new(),
+            unsaved: true,
         };
-        local.save()?;
-        self.sheets.push(local);
-        self.sort();
+        self.add(local)?;
         Ok(id)
     }
 
@@ -302,12 +400,10 @@ impl Library {
             origin,
             draft: None,
             updated: now_ms(),
-            path: self.path(Some(&host), sheet.id),
+            path: PathBuf::new(),
+            unsaved: true,
         };
-        local.save()?;
-        self.sheets.push(local);
-        self.sort();
-        Ok(())
+        self.add(local)
     }
 
     pub fn find(&mut self, host: &[u8; 32], id: SheetId) -> Option<&mut LocalSheet> {
@@ -372,19 +468,13 @@ impl Library {
     }
 
     pub fn unlink(&mut self, host: &[u8; 32], id: SheetId) -> Result<()> {
-        let Some(at) = self
-            .sheets
-            .iter()
-            .position(|s| s.sheet.id == id && s.is_from(host))
-        else {
+        let Some(local) = self.find(host, id) else {
             return Ok(());
         };
-        let old = &self.sheets[at];
-        let (sheet, template, path) = (old.shown(), old.template.clone(), old.path.clone());
-        self.create(sheet, template)?;
-        self.sheets.retain(|s| s.path != path);
-        fs::remove_file(path)?;
-        Ok(())
+        local.sheet = local.shown();
+        local.sheet.id = SheetId::random();
+        (local.origin, local.draft) = (None, None);
+        local.save()
     }
 
     pub fn delete(&mut self, at: usize) -> Result<()> {
@@ -392,6 +482,16 @@ impl Library {
         self.sheets.remove(at);
         Ok(())
     }
+}
+
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// Nome da ficha guardada neste arquivo.
+pub(crate) fn name_in(path: &Path) -> Option<String> {
+    Some(read(path).ok()?.shown().name)
 }
 
 fn read(path: &Path) -> Result<LocalSheet> {
@@ -413,6 +513,7 @@ fn read(path: &Path) -> Result<LocalSheet> {
         draft: file.draft,
         updated: file.updated,
         path: path.into(),
+        unsaved: false,
     })
 }
 

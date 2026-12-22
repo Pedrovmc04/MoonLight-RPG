@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,6 +14,7 @@ use thiserror::Error;
 use crate::{
     dice::{MAX_DICE, MAX_INPUT_CHARS, MAX_TERMS, RolledTerm},
     docs::{self, Access, Doc, DocId, ImageId},
+    folders,
     invite::Token,
     library::{MAX_CHANGES, Proposed},
     light::{self, Light, LightId, Wall, WallId},
@@ -32,7 +34,7 @@ pub const EXTENSION: &str = "mlroom";
 const APPLICATION_ID: i32 = 0x4D4C_5250; // "MLRP"
 const SCHEMA: i32 = 4;
 /// Cópias feitas antes de mudar o formato de uma sala.
-pub const COPIES_DIR: &str = "copias";
+pub const COPIES_DIR: &str = "Cópias de segurança";
 /// Arquivo exportado: uma sala inteira, com tudo dentro.
 pub const EXPORT_EXTENSION: &str = "moonlight";
 const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -164,8 +166,15 @@ pub enum StoreError {
     Import(String),
     #[error("Falha no arquivo da sala: {0}")]
     Sql(rusqlite::Error),
-    #[error("Falha ao acessar o disco: {0}")]
+    #[error("{}", folders::explain(.0))]
     Io(#[from] std::io::Error),
+}
+
+impl StoreError {
+    /// O problema é da pasta, e não da sala.
+    pub fn is_disk(&self) -> bool {
+        matches!(self, Self::Io(_))
+    }
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -173,6 +182,10 @@ impl From<rusqlite::Error> for StoreError {
         match e.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::InUse,
             Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => Self::NotARoom,
+            Some(ErrorCode::DiskFull) => Self::Io(ErrorKind::StorageFull.into()),
+            Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied | ErrorCode::CannotOpen) => {
+                Self::Io(ErrorKind::PermissionDenied.into())
+            }
             _ => Self::Sql(e),
         }
     }
@@ -232,6 +245,8 @@ pub struct RoomListing {
 pub struct RoomInfo {
     pub name: String,
     pub last_opened: i64,
+    /// Duas salas com a mesma chave são cópias uma da outra.
+    pub key: Option<[u8; 32]>,
 }
 
 pub fn now_ms() -> i64 {
@@ -249,7 +264,7 @@ pub fn list_rooms(dir: &Path) -> Result<Vec<RoomListing>> {
     for file in fs::read_dir(dir)? {
         let path = file?.path();
         if path.extension().is_some_and(|e| e == EXTENSION) {
-            let info = read_info(&path);
+            let info = room_info(&path);
             rooms.push(RoomListing { path, info });
         }
     }
@@ -257,14 +272,104 @@ pub fn list_rooms(dir: &Path) -> Result<Vec<RoomListing>> {
     Ok(rooms)
 }
 
-fn read_info(path: &Path) -> Result<RoomInfo> {
+/// Arquivos da mesma sala, como os que o OneDrive cria quando dois computadores mudam a
+/// sala ao mesmo tempo.
+pub fn twins(rooms: &[RoomListing]) -> Vec<Vec<&Path>> {
+    let mut by_key: HashMap<[u8; 32], Vec<&Path>> = HashMap::new();
+    for room in rooms {
+        if let Ok(RoomInfo { key: Some(key), .. }) = room.info {
+            by_key.entry(key).or_default().push(&room.path);
+        }
+    }
+    let mut twins: Vec<_> = by_key.into_values().filter(|all| all.len() > 1).collect();
+    twins.sort();
+    twins
+}
+
+/// O arquivo está só na nuvem: ler agora faria a tela esperar a internet.
+#[cfg(windows)]
+fn in_the_cloud(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    fs::metadata(path)
+        .is_ok_and(|m| m.file_attributes() & (RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0)
+}
+
+#[cfg(not(windows))]
+fn in_the_cloud(_: &Path) -> bool {
+    false
+}
+
+/// O SQLite só diz que não conseguiu abrir. O Windows diz o motivo, como outro programa
+/// segurando o arquivo.
+fn openable(path: &Path) -> Result<()> {
+    fs::File::options().read(true).write(true).open(path)?;
+    Ok(())
+}
+
+pub fn room_info(path: &Path) -> Result<RoomInfo> {
+    if in_the_cloud(path) {
+        return Ok(RoomInfo {
+            name: path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
+            last_opened: 0,
+            key: None,
+        });
+    }
+    openable(path)?;
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::ZERO)?;
     check_header(&db)?;
     Ok(RoomInfo {
         name: meta(&db, "name")?.ok_or(StoreError::NotARoom)?,
         last_opened: meta(&db, "last_opened")?.unwrap_or(0),
+        key: meta(&db, "key")?,
     })
+}
+
+/// Copia uma sala fechada para um arquivo só, com o que estava nos auxiliares, e confere a
+/// cópia. O formato continua o mesmo.
+pub fn copy_room(from: &Path, to: &Path) -> Result<()> {
+    openable(from)?;
+    let db = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_millis(200))?;
+    check_header(&db)?;
+    integrity(&db)?;
+    let store = Store {
+        db,
+        path: from.into(),
+    };
+    store.copy_to(to)?;
+    let copy = Connection::open_with_flags(to, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if census(&store.db)? != census(&copy)? {
+        return Err(StoreError::Copy(
+            "a cópia saiu diferente do original".into(),
+        ));
+    }
+    drop(copy);
+    // Só depois de estar mesmo no disco o arquivo ganha o nome final.
+    fs::File::options().write(true).open(to)?.sync_all()?;
+    Ok(())
+}
+
+/// Linhas de cada tabela, e a chave da sala.
+type Census = (Vec<(String, i64)>, Option<[u8; 32]>);
+
+fn census(db: &Connection) -> Result<Census> {
+    let mut query = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY 1")?;
+    let names = query.query_map([], |r| r.get::<_, String>(0))?;
+    let mut tables = Vec::new();
+    for name in names {
+        let name = name?;
+        let quoted = name.replace('"', "\"\"");
+        let count = format!("SELECT count(*) FROM \"{quoted}\"");
+        tables.push((name, db.query_row(&count, [], |r| r.get(0))?));
+    }
+    Ok((tables, meta(db, "key")?))
 }
 
 /// Apaga a sala para sempre, com os arquivos auxiliares do SQLite.
@@ -272,15 +377,15 @@ pub fn delete_room(path: &Path) -> Result<()> {
     if path.extension().is_none_or(|e| e != EXTENSION) {
         return Err(StoreError::NotARoom);
     }
-    if matches!(read_info(path), Err(StoreError::InUse)) {
+    if matches!(room_info(path), Err(StoreError::InUse)) {
         return Err(StoreError::InUse);
     }
     fs::remove_file(path)?;
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut side = path.as_os_str().to_owned();
         side.push(suffix);
         match fs::remove_file(side) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
     }
@@ -310,11 +415,27 @@ pub struct Store {
     path: PathBuf,
 }
 
+impl Drop for Store {
+    /// Fechada, a sala é um arquivo só: o auxiliar vazio também sai.
+    fn drop(&mut self) {
+        let mode = self
+            .db
+            .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0));
+        if mode.is_ok_and(|m| m == "truncate") {
+            let _ = self
+                .db
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()));
+        }
+    }
+}
+
 impl Store {
     pub fn create(dir: &Path, name: &str) -> Result<Self> {
         let name = clean_name(name, MAX_ROOM_NAME_CHARS).ok_or(StoreError::BadName)?;
-        fs::create_dir_all(dir)?;
-        Self::create_at(new_path(dir), &name)
+        let path = folders::reserve(dir, &name, EXTENSION)?;
+        Self::create_at(path.clone(), &name).inspect_err(|_| {
+            let _ = fs::remove_file(path);
+        })
     }
 
     fn create_at(path: PathBuf, name: &str) -> Result<Self> {
@@ -337,6 +458,7 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        openable(path)?;
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(Duration::from_millis(200))?;
         check_header(&db)?;
@@ -365,10 +487,12 @@ impl Store {
                 .parent()
                 .unwrap_or(Path::new("."))
                 .join(COPIES_DIR);
-            fs::create_dir_all(&dir)?;
             let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
-            let name = format!("{stem}-formato{schema}-{}.{EXTENSION}", now_ms());
-            self.copy_to(&dir.join(name))
+            let name = format!("{stem} (formato {schema})");
+            let target = folders::reserve(&dir, &name, EXTENSION)?;
+            self.copy_to(&target).inspect_err(|_| {
+                let _ = fs::remove_file(&target);
+            })
         };
         copy().map_err(|e| StoreError::Copy(e.to_string()))?;
         let tx = self.db.transaction()?;
@@ -402,23 +526,29 @@ impl Store {
         temp.push(".parcial");
         let temp = PathBuf::from(temp);
         match fs::remove_file(&temp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
         let done = self
             .copy_to(&temp)
-            .and_then(|()| Ok(fs::rename(&temp, target)?));
+            .and_then(|()| Ok(folders::rename(&temp, target)?));
         if done.is_err() {
             let _ = fs::remove_file(&temp);
         }
         done
     }
 
-    /// Trava exclusiva: duas janelas nunca escrevem na mesma sala.
+    /// Trava exclusiva: duas janelas nunca escrevem na mesma sala. Sem WAL, porque a pasta
+    /// pode estar no OneDrive: depois de cada mudança a sala inteira está em um arquivo só,
+    /// e levar esse arquivo para outro computador leva tudo.
     fn configure(db: &Connection) -> Result<()> {
         db.busy_timeout(Duration::from_millis(200))?;
         db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let mode: String =
+            db.pragma_update_and_check(None, "journal_mode", "TRUNCATE", |r| r.get(0))?;
+        if mode != "truncate" {
+            return Err(StoreError::InUse);
+        }
         db.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(())
     }
@@ -1020,11 +1150,6 @@ fn from_json<T: serde::de::DeserializeOwned>(row: &Row, column: usize) -> rusqli
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(e)))
 }
 
-fn new_path(dir: &Path) -> PathBuf {
-    let id = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 8]>());
-    dir.join(format!("{id}.{EXTENSION}"))
-}
-
 fn integrity(db: &Connection) -> Result<()> {
     let verdict: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
     if verdict == "ok" {
@@ -1122,8 +1247,11 @@ pub fn import_room(dir: &Path, file: &Path) -> Result<Imported> {
     // Fechar junta tudo em um arquivo só.
     drop(target);
     drop(source);
-    let path = new_path(dir);
-    fs::rename(&built.0, &path)?;
+    let path = folders::reserve(dir, &name, EXTENSION)?;
+    if let Err(e) = folders::rename(&built.0, &path) {
+        let _ = fs::remove_file(path);
+        return Err(e.into());
+    }
     Ok(Imported {
         path,
         name,

@@ -14,3 +14,4 @@ Lista do que notei ao usar e testar o programa. Nada aqui impede o uso.
 ## Para depois das etapas
 
 - [ ] Oferecer “Restaurar sala de demonstração”, que cria uma cópia nova sem tocar na atual.
+- [x] Guardar em Documentos o que a pessoa cria, com nomes legíveis.

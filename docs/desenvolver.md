@@ -20,8 +20,13 @@ cargo test -p moonlight-core --test online -- --ignored   # usa a internet
 cargo build --release
 ```
 
-Com `MOONLIGHT_DEMO=1` no ambiente, a compilação gera um programa de demonstração, que guarda
-tudo na pasta `dados` ao lado dele e não abre as salas do programa normal.
+Com `MOONLIGHT_DEMO=1` no ambiente, a compilação gera um programa de demonstração. Ele usa
+`Documentos\MoonLight-RPG (demonstração)` e não abre as salas do programa normal.
+
+O conteúdo da pessoa fica em Documentos, e `core/src/folders.rs` cuida dos nomes, das cópias e
+da mudança de pasta. As preferências ficam em `%APPDATA%`. Para testar sem tocar nas pastas de
+verdade, use `--data-dir <pasta>` para as preferências e `--docs-dir <pasta>` no lugar de
+Documentos. As salas não usam WAL, porque a pasta pode estar no OneDrive.
 
 O computador do mestre é a autoridade: `core/src/table.rs` valida cada ação, sorteia os
 dados e decide quem recebe cada mensagem. Ao mudar as mensagens de rede, aumente

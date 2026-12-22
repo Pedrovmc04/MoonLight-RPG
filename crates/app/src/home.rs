@@ -11,7 +11,7 @@ use eframe::egui::{
 use moonlight_core::{
     invite::Invite,
     model::{MAX_NAME_CHARS, MAX_ROOM_NAME_CHARS, clean_name},
-    store::{Imported, RoomListing, StoreError, delete_room, import_room, list_rooms},
+    store::{Imported, RoomListing, StoreError, delete_room, import_room, list_rooms, twins},
 };
 
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
     design::{self, COLUMN, Tokens, radius, space},
     icons::Icon,
     native::{Ask, Picker},
+    place::Files,
     scene,
     settings::Settings,
     widgets::{
@@ -60,6 +61,8 @@ pub struct Home {
     rooms_dir: PathBuf,
     rooms: Result<Vec<RoomListing>, StoreError>,
     pub error: Option<String>,
+    /// O erro é da pasta: a tela oferece escolher outra.
+    folder_error: bool,
     /// Modelos de ficha que não puderam ser lidos.
     pub problems: Vec<String>,
     /// Boa notícia, como uma sala importada.
@@ -93,6 +96,7 @@ impl Home {
             rooms: list_rooms(&rooms_dir),
             rooms_dir,
             error: None,
+            folder_error: false,
             problems: Vec::new(),
             done: None,
             dialog: None,
@@ -105,11 +109,28 @@ impl Home {
         self.rooms = list_rooms(&self.rooms_dir);
     }
 
+    /// As salas estão em outra pasta, ou chegaram outras.
+    pub fn move_to(&mut self, rooms_dir: PathBuf) {
+        self.rooms_dir = rooms_dir;
+        self.refresh();
+    }
+
+    pub fn fail(&mut self, e: &StoreError) {
+        self.folder_error = e.is_disk();
+        self.error = Some(e.to_string());
+    }
+
     pub fn rooms_dir(&self) -> &Path {
         &self.rooms_dir
     }
 
-    pub fn show(&mut self, ui: &mut Ui, t: &Tokens, settings: &mut Settings) -> Option<HomeAction> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        settings: &mut Settings,
+        files: &mut Files,
+    ) -> Option<HomeAction> {
         let mut action = None;
         self.poll_import(ui.ctx());
         CentralPanel::no_frame()
@@ -122,7 +143,7 @@ impl Home {
                 action = self.hero(ui, t, sky);
                 let body = Rect::from_min_max(sky.left_bottom(), full.max);
                 ui.scope_builder(UiBuilder::new().max_rect(column(body)), |ui| {
-                    action = self.rooms(ui, t, settings).or(action.take());
+                    action = self.rooms(ui, t, settings, files).or(action.take());
                 });
             });
         self.show_dialog(ui, t, settings).or(action)
@@ -147,7 +168,7 @@ impl Home {
         self.importing = None;
         self.refresh();
         match result {
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.fail(&e),
             Ok(room) if room.renewed => {
                 self.done = Some(format!(
                     "Você já tinha esta sala, e ela não foi mexida. A do arquivo entrou como “{}”, com outro convite.",
@@ -217,7 +238,13 @@ impl Home {
         });
     }
 
-    fn rooms(&mut self, ui: &mut Ui, t: &Tokens, settings: &mut Settings) -> Option<HomeAction> {
+    fn rooms(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        settings: &mut Settings,
+        files: &mut Files,
+    ) -> Option<HomeAction> {
         let mut action = None;
         if let Some(error) = &self.error {
             let close = t
@@ -227,6 +254,10 @@ impl Home {
                         let close = Btn::icon_only(Icon::Close, "Fechar aviso").show(ui, t);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             message(ui, Icon::Alert, t.error, error);
+                            let other = Btn::new(Kind::Secondary, "Escolher outra pasta");
+                            if self.folder_error && other.show(ui, t).clicked() {
+                                action = Some(HomeAction::Settings);
+                            }
                         });
                         close.clicked()
                     })
@@ -237,14 +268,28 @@ impl Home {
                 self.error = None;
             }
         }
+        files.home(ui, t);
         if let Some(done) = &self.done {
             message(ui, Icon::Check, t.success, done);
         }
         let mut entries: Vec<Entry> = Vec::new();
         let mut broken = self.problems.clone();
+        broken.extend(files.problems.iter().cloned());
         match &self.rooms {
             Err(e) => broken.push(e.to_string()),
             Ok(rooms) => {
+                for same in twins(rooms) {
+                    let names: Vec<_> = same
+                        .iter()
+                        .map(|p| {
+                            format!("“{}”", p.file_name().unwrap_or_default().to_string_lossy())
+                        })
+                        .collect();
+                    broken.push(format!(
+                        "Estes arquivos são cópias da mesma sala: {}. O OneDrive faz isso quando dois computadores mudam a sala ao mesmo tempo. Abra cada um, veja qual está completo e guarde o outro fora da pasta Mesas.",
+                        names.join(", ")
+                    ));
+                }
                 for room in rooms {
                     match &room.info {
                         Ok(info) => entries.push(Entry {
@@ -435,7 +480,10 @@ impl Home {
                 let detail = "A conversa, os documentos, as fichas e a lista de jogadores somem para sempre. O convite desta sala deixa de funcionar.";
                 if let Some(yes) = confirm(ui.ctx(), t, &heading, detail, "Apagar sala") {
                     if yes {
-                        self.error = delete_room(path).err().map(|e| e.to_string());
+                        if let Err(e) = delete_room(path) {
+                            self.folder_error = false;
+                            self.error = Some(e.to_string());
+                        }
                         self.rooms = list_rooms(&self.rooms_dir);
                     }
                     done = true;
@@ -549,6 +597,17 @@ pub fn day_name(day: NaiveDate, today: NaiveDate) -> String {
 /// Página simples com botão de voltar, usada pelas configurações fora da mesa.
 pub fn page(ui: &mut Ui, t: &Tokens, content: impl FnOnce(&mut Ui)) -> bool {
     page_in(ui, t, column, content)
+}
+
+/// Sem saída: algo precisa terminar antes.
+pub fn blank(ui: &mut Ui, t: &Tokens, content: impl FnOnce(&mut Ui)) {
+    let frame = Frame::new()
+        .fill(t.bg)
+        .inner_margin(Margin::symmetric(0, space::L as i8));
+    CentralPanel::no_frame().frame(frame).show(ui, |ui| {
+        let area = column(ui.max_rect());
+        ui.scope_builder(UiBuilder::new().max_rect(area), content);
+    });
 }
 
 /// Para telas com duas colunas.

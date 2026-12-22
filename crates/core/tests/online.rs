@@ -414,7 +414,9 @@ fn the_host_survives_hostile_clients() {
         recv.read_exact(&mut greeting).await.unwrap();
         let first: HostMsg = read_msg(&mut recv, MAX_FROM_HOST).await.unwrap();
         assert!(matches!(first, HostMsg::Welcome { .. }));
-        // Rajada: o excesso é recusado, não gravado.
+        // Rajada: o excesso é recusado, não gravado. O limite devolve 10 ações por segundo,
+        // então um disco ocupado deixa passar mais.
+        let start = std::time::Instant::now();
         for id in 0..60 {
             let act = PlayerMsg::Act {
                 id,
@@ -430,7 +432,11 @@ fn the_host_survives_hostile_clients() {
                 _ => {}
             }
         }
-        assert!((20..40).contains(&done), "{done} aceitas");
+        let most = 21.0 + 10.0 * start.elapsed().as_secs_f32();
+        assert!(
+            done >= 20 && done as f32 <= most,
+            "{done} aceitas, até {most}"
+        );
         send.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
         while read_msg::<HostMsg>(&mut recv, MAX_FROM_HOST).await.is_ok() {}
         endpoint.close().await;

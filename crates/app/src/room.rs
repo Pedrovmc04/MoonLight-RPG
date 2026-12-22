@@ -13,6 +13,7 @@ use eframe::egui::{
     StrokeKind, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use moonlight_core::{
+    folders::{Folders, safe_name},
     library::Library,
     model::{Action, Person, PersonId, PlayerId},
     net::{HostSession, NetMode, PlayerSession},
@@ -32,7 +33,8 @@ use crate::{
     files::{self, Click, Files},
     icons::{self, Icon},
     models::Models,
-    native::{Ask, Picker, file_name},
+    native::{Ask, Picker},
+    place::section_in_room,
     settings::Settings,
     settings_view,
     sheets::{self, Moving, NewSheet, Request, Sheets},
@@ -825,7 +827,7 @@ impl Room {
     }
 
     /// Parte das configurações que só existe com uma sala aberta pelo mestre.
-    fn room_copy(&mut self, ui: &mut Ui, t: &Tokens) {
+    fn room_copy(&mut self, ui: &mut Ui, t: &Tokens, exports: &Folders) {
         ui.label(bold("Cópia da sala"));
         let text = "Um arquivo só, com conversa, documentos, cenas, mapas, imagens e fichas. Para usar em outro computador, escolha “Importar sala” na tela inicial. Guarde bem: ele também leva a chave do convite.";
         ui.add(Label::new(RichText::new(text).color(t.muted)).wrap());
@@ -838,10 +840,10 @@ impl Room {
         let save = Btn::new(Kind::Secondary, label).enabled(!busy);
         if save.show(ui, t).clicked() && !busy {
             let today = chrono::Local::now().format("%Y-%m-%d");
-            let name = format!("{} {today}.{EXPORT_EXTENSION}", file_name(&self.name));
+            let name = format!("{} {today}.{EXPORT_EXTENSION}", safe_name(&self.name));
             self.exporting = Some(Picker::new(
                 ui.ctx(),
-                Ask::Save(name),
+                Ask::Save(name, exports.exports()),
                 "Salvar cópia da sala",
                 "Sala do MoonLight-RPG",
                 "*.moonlight",
@@ -1033,9 +1035,12 @@ impl Room {
             Tab::Players if self.is_gm() => self.players_tab(ui, t),
             Tab::Settings => {
                 let gm = self.is_gm();
-                settings_view::show_with(ui, t, settings, |ui| {
+                settings_view::show(ui, t, settings, |ui| {
                     if gm {
-                        self.room_copy(ui, t);
+                        self.room_copy(ui, t, &models.folders);
+                    }
+                    if let Some(why) = section_in_room(ui, t, &models.folders.root) {
+                        self.notice(why);
                     }
                 });
             }
@@ -1851,7 +1856,7 @@ mod tests {
             ctx,
             settings,
             library: Library::load(&dir.join("fichas")),
-            models: Models::new(dir.join("modelos")),
+            models: Models::new(Folders { root: dir.into() }, dir.join("modelos")),
             at: Pos2::ZERO,
         }
     }

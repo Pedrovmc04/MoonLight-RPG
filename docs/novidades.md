@@ -1,5 +1,9 @@
 # Novidades
 
+## Depois da 0.2.2
+
+- **Seus arquivos em Documentos:** salas, fichas e modelos ficam em `Documentos\MoonLight-RPG`, com o nome de cada um. O que você já tinha é copiado e conferido na primeira abertura, e os originais ficam onde estavam. Em Configurações, Arquivos, dá para ver, abrir e mudar a pasta.
+
 ## 0.2
 
 - **Luz e visão:** paredes, janelas, portas, tochas e o que cada personagem enxerga. O jogador não recebe o que o token dele não alcança.

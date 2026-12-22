@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use chrono::Utc;
 use eframe::egui;
 use moonlight_core::{
+    folders::Place,
     invite::Invite,
     library::Library,
     net::{HostSession, NetMode, PlayerSession},
@@ -19,6 +20,7 @@ use crate::{
     home::{self, Home, HomeAction},
     library_view::LibraryView,
     models::Models,
+    place::Files,
     room::Room,
     settings::{JoinedRoom, Settings, load_identity},
     settings_view,
@@ -35,6 +37,18 @@ enum Screen {
     Room(Box<Room>),
 }
 
+/// De onde o programa começa.
+pub struct Start {
+    /// Preferências, identidade e o que não é conteúdo.
+    pub config: PathBuf,
+    /// Pasta Documentos da pessoa.
+    pub documents: PathBuf,
+    /// Pasta do programa dentro dela.
+    pub name: String,
+    /// Onde versões anteriores guardavam o conteúdo.
+    pub old: Vec<PathBuf>,
+}
+
 pub struct MoonlightApp {
     // A ordem importa: a sala se despede da rede antes de o runtime acabar.
     screen: Screen,
@@ -44,6 +58,8 @@ pub struct MoonlightApp {
     models: Models,
     /// Convite usado para entrar, guardado na lista quando a entrada dá certo.
     joining: Option<(Invite, String)>,
+    files: Files,
+    /// Preferências e identidade.
     dir: PathBuf,
     identity: [u8; 32],
     settings: Settings,
@@ -54,7 +70,13 @@ pub struct MoonlightApp {
 }
 
 impl MoonlightApp {
-    pub fn new(ctx: &egui::Context, dir: PathBuf, runtime: Runtime) -> anyhow::Result<Self> {
+    pub fn new(ctx: &egui::Context, start: Start, runtime: Runtime) -> anyhow::Result<Self> {
+        let Start {
+            config: dir,
+            documents,
+            name,
+            old,
+        } = start;
         let identity = load_identity(&dir)
             .with_context(|| format!("não foi possível usar a pasta {}", dir.display()))?;
         let settings = Settings::load(&dir);
@@ -62,15 +84,19 @@ impl MoonlightApp {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         fonts::install(ctx);
         design::apply(ctx, &settings);
-        let mut home = Home::new(dir.join("rooms"));
-        let models = Models::new(dir.join("modelos"));
+        let place = Place::load(&dir, documents.join(&name));
+        let files = Files::new(ctx, place, name, old);
+        let folders = files.folders();
+        let mut home = Home::new(folders.rooms());
+        let models = Models::new(folders.clone(), dir.join("modelos"));
         home.problems.clone_from(&models.catalog.problems);
         Ok(Self {
             screen: Screen::Home,
             home,
-            library: Library::load(&dir.join("fichas")),
+            library: Library::load(&folders.sheets()),
             models,
             joining: None,
+            files,
             dir,
             identity,
             applied: settings.clone(),
@@ -86,6 +112,22 @@ impl MoonlightApp {
         self.screen = Screen::Home;
         self.joining = None;
         self.home.refresh();
+        self.files.remember();
+        let problems = &self.models.catalog.problems;
+        self.home.problems.clone_from(problems);
+        if let Err(e) = self.library.flush() {
+            self.home.error = Some(e.to_string());
+        }
+    }
+
+    /// A pasta mudou ou recebeu arquivos.
+    fn reload(&mut self) {
+        let folders = self.files.folders();
+        self.home.move_to(folders.rooms());
+        if let Err(e) = self.library.move_to(&folders.sheets()) {
+            self.home.error = Some(e.to_string());
+        }
+        self.models.move_to(folders);
         let problems = &self.models.catalog.problems;
         self.home.problems.clone_from(problems);
     }
@@ -149,7 +191,7 @@ impl MoonlightApp {
             Ok((session, events)) => {
                 self.screen = Screen::Room(Box::new(Room::host(session, events, &self.settings)));
             }
-            Err(e) => self.home.error = Some(e.to_string()),
+            Err(e) => self.home.fail(&e),
         }
     }
 
@@ -221,6 +263,9 @@ impl eframe::App for MoonlightApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.limit_fps();
         self.poll_room(ctx);
+        if self.files.poll(ctx) {
+            self.reload();
+        }
         self.sync_settings(ctx);
     }
 
@@ -230,10 +275,17 @@ impl eframe::App for MoonlightApp {
         let mut action = None;
         let mut back = false;
         match &mut self.screen {
-            Screen::Home => action = self.home.show(ui, &t, &mut self.settings),
+            _ if self.files.busy() => {
+                home::blank(ui, &t, |ui| self.files.wait(ui, &t));
+            }
+            Screen::Home => {
+                action = self.home.show(ui, &t, &mut self.settings, &mut self.files);
+            }
             Screen::Settings => {
                 back = home::page(ui, &t, |ui| {
-                    settings_view::show(ui, &t, &mut self.settings);
+                    settings_view::show(ui, &t, &mut self.settings, |ui| {
+                        self.files.section(ui, &t);
+                    });
                 });
             }
             Screen::Library(view) => {
@@ -264,6 +316,10 @@ impl eframe::App for MoonlightApp {
     fn on_exit(&mut self) {
         self.close_screen();
         self.models.keep_draft();
+        if self.library.flush().is_err() {
+            // Volta para a pasta certa na próxima abertura.
+            let _ = self.library.rescue(&self.dir.join("fichas"));
+        }
         if self.settings != self.applied {
             self.unsaved_since = Some(Instant::now());
         }

@@ -13,8 +13,8 @@ pub enum Ask {
     Open,
     /// Um ou mais arquivos.
     Many,
-    /// Com o nome sugerido.
-    Save(String),
+    /// Com o nome e a pasta sugeridos.
+    Save(String, PathBuf),
 }
 
 /// Uma pergunta em aberto. Guarde e consulte a cada quadro.
@@ -38,6 +38,17 @@ impl Picker {
         Self(rx)
     }
 
+    /// Escolher uma pasta.
+    pub fn folder(ctx: &Context, title: &'static str) -> Self {
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(system::pick_folder(title).into_iter().collect());
+            ctx.request_repaint();
+        });
+        Self(rx)
+    }
+
     /// `None` enquanto a janela está aberta; `Some(None)` se a pessoa desistiu.
     pub fn answer(&self) -> Option<Option<PathBuf>> {
         Some(self.answers()?.into_iter().next())
@@ -53,23 +64,16 @@ impl Picker {
     }
 }
 
-/// Nome aceito pelo Windows, tirado do nome da sala.
-pub fn file_name(name: &str) -> String {
-    let plain: String = name
-        .chars()
-        .map(|c| if "<>:\"/\\|?*".contains(c) { '-' } else { c })
-        .collect();
-    let plain = plain.trim_matches(['.', ' ']);
-    if plain.is_empty() {
-        "sala".into()
-    } else {
-        plain.into()
-    }
-}
+pub use system::open_folder;
 
 #[cfg(windows)]
 mod system {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use std::{
+        ffi::OsString,
+        io,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+        path::{Path, PathBuf},
+    };
 
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -89,7 +93,11 @@ mod system {
         let extension = extensions.split(';').next().unwrap_or("");
         let extension = wide(extension.trim_start_matches("*."));
         let mut file = vec![0u16; PATH_MAX];
-        if let Ask::Save(name) = ask {
+        let mut place = Vec::new();
+        if let Ask::Save(name, dir) = ask {
+            // Sem a pasta, o Windows sugere outra.
+            let _ = std::fs::create_dir_all(dir);
+            place = dir.as_os_str().encode_wide().chain([0]).collect();
             let room = PATH_MAX - 1;
             for (slot, unit) in file.iter_mut().zip(name.encode_utf16().take(room)) {
                 *slot = unit;
@@ -102,11 +110,16 @@ mod system {
             lpstrFile: file.as_mut_ptr(),
             nMaxFile: PATH_MAX as u32,
             lpstrTitle: title.as_ptr(),
+            lpstrInitialDir: if place.is_empty() {
+                std::ptr::null()
+            } else {
+                place.as_ptr()
+            },
             lpstrDefExt: extension.as_ptr(),
             Flags: match ask {
                 Ask::Open => common | OFN_FILEMUSTEXIST,
                 Ask::Many => common | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT,
-                Ask::Save(_) => common | OFN_OVERWRITEPROMPT,
+                Ask::Save(..) => common | OFN_OVERWRITEPROMPT,
             },
             ..Default::default()
         };
@@ -115,7 +128,7 @@ mod system {
         let chosen = unsafe {
             match ask {
                 Ask::Open | Ask::Many => GetOpenFileNameW(&mut request),
-                Ask::Save(_) => GetSaveFileNameW(&mut request),
+                Ask::Save(..) => GetSaveFileNameW(&mut request),
             }
         };
         if chosen == 0 {
@@ -134,6 +147,69 @@ mod system {
         };
         if names.is_empty() { vec![first] } else { names }
     }
+
+    pub fn pick_folder(title: &str) -> Option<PathBuf> {
+        use windows::{
+            Win32::{
+                System::Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+                    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                },
+                UI::Shell::{
+                    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog,
+                    IFileOpenDialog, SIGDN_FILESYSPATH,
+                },
+            },
+            core::HSTRING,
+        };
+        let ask = || -> windows::core::Result<PathBuf> {
+            // SAFETY: esta linha de execução é só desta janela e já iniciou o COM; o texto
+            // devolvido é copiado antes de ser solto.
+            unsafe {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                let options = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+                )?;
+                dialog.SetTitle(&HSTRING::from(title))?;
+                dialog.Show(None)?;
+                let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+                CoTaskMemFree(Some(name.0.cast()));
+                Ok(path)
+            }
+        };
+        // SAFETY: cada início que deu certo tem o seu fim, na mesma linha de execução.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+            let path = ask().ok();
+            CoUninitialize();
+            path
+        }
+    }
+
+    /// Mostra a pasta no Explorador.
+    pub fn open_folder(path: &Path) -> io::Result<()> {
+        use windows::{
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            core::{HSTRING, w},
+        };
+        if !path.is_dir() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        // SAFETY: os textos vivem até o fim da chamada.
+        let done = unsafe {
+            let path = HSTRING::from(path);
+            ShellExecuteW(None, w!("explore"), &path, None, None, SW_SHOWNORMAL)
+        };
+        // O Windows responde com um número maior que 32 quando dá certo.
+        if done.0 as usize > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -141,15 +217,12 @@ mod system {
     pub fn pick(_: &super::Ask, _: &str, _: &str, _: &str) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    pub fn pick_folder(_: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 
-    #[test]
-    fn room_names_become_file_names() {
-        assert_eq!(file_name("A Mina: parte 1/2"), "A Mina- parte 1-2");
-        assert_eq!(file_name(" ..."), "sala");
+    pub fn open_folder(_: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }

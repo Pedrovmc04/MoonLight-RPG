@@ -13,6 +13,7 @@ use std::{
 use eframe::egui::{
     ComboBox, DragValue, Label, Popup, PopupCloseBehavior, RichText, ScrollArea, TextEdit, Ui, vec2,
 };
+use moonlight_core::folders::{self, Folders};
 use moonlight_core::{
     docs::fold,
     sheet::{
@@ -30,7 +31,7 @@ use crate::{
     design::{COLUMN, Tokens, space},
     desk::{left, row},
     icons::Icon,
-    native::{self, Picker, file_name},
+    native::{self, Picker},
     sheet_view::{self, Rights, SheetView},
     widgets::{Btn, Kind, bold, confirm, field, message, segmented, title},
 };
@@ -94,7 +95,9 @@ struct Draft {
 
 pub struct Models {
     pub catalog: Arc<Catalog>,
-    dir: PathBuf,
+    pub folders: Folders,
+    /// O rascunho fica com as preferências: ainda não é um modelo.
+    drafts: PathBuf,
     draft: Option<Draft>,
     leaving: bool,
     importing: Option<Picker>,
@@ -1127,10 +1130,11 @@ pub struct Shown {
 }
 
 impl Models {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(folders: Folders, drafts: PathBuf) -> Self {
         let mut models = Self {
-            catalog: Arc::new(Catalog::load(&dir)),
-            dir,
+            catalog: Arc::new(Catalog::load(&folders.templates())),
+            folders,
+            drafts,
             draft: None,
             leaving: false,
             importing: None,
@@ -1138,7 +1142,7 @@ impl Models {
             good: None,
             error: None,
         };
-        if let Some(raw) = fs::read_to_string(models.dir.join(DRAFT))
+        if let Some(raw) = fs::read_to_string(models.drafts.join(DRAFT))
             .ok()
             .and_then(|text| serde_json::from_str::<RawTemplate>(&text).ok())
         {
@@ -1147,6 +1151,12 @@ impl Models {
             models.draft = Some(Draft::new(raw, saved.unwrap_or_default(), fixed));
         }
         models
+    }
+
+    /// Os modelos estão em outra pasta, ou chegaram outros. O rascunho continua aberto.
+    pub fn move_to(&mut self, folders: Folders) {
+        self.catalog = Arc::new(Catalog::load(&folders.templates()));
+        self.folders = folders;
     }
 
     pub fn editing(&self) -> bool {
@@ -1159,10 +1169,10 @@ impl Models {
 
     /// O que ainda não foi salvo espera a próxima vez que o aplicativo abrir.
     pub fn keep_draft(&self) {
-        let file = self.dir.join(DRAFT);
+        let file = self.drafts.join(DRAFT);
         let kept = match &self.draft {
             Some(draft) if draft.dirty() => {
-                fs::create_dir_all(&self.dir).and_then(|()| fs::write(&file, draft.raw.text()))
+                fs::create_dir_all(&self.drafts).and_then(|()| fs::write(&file, draft.raw.text()))
             }
             _ if file.exists() => fs::remove_file(&file),
             _ => Ok(()),
@@ -1183,27 +1193,33 @@ impl Models {
         }
         let before = self.catalog.latest(&raw.id).map(|t| t.version);
         raw.versao = before.map_or(1, |v| v + 1);
+        let dir = self.folders.templates();
+        // Um arquivo que o catálogo não conseguiu ler também não é substituído.
+        while dir
+            .join(format!("{}-v{}.json", raw.id, raw.versao))
+            .exists()
+        {
+            raw.versao += 1;
+        }
         raw.formato = FORMAT;
         let text = raw.text();
         Template::parse(&text).map_err(|e| e.to_string())?;
         let name = |version: u32| format!("{}-v{version}.json", raw.id);
         let write = || -> std::io::Result<()> {
-            fs::create_dir_all(&self.dir)?;
-            let temp = self.dir.join("novo.tmp");
-            fs::write(&temp, &text)?;
-            fs::rename(temp, self.dir.join(name(raw.versao)))?;
+            fs::create_dir_all(&dir)?;
+            folders::write(&dir.join(name(raw.versao)), text.as_bytes())?;
             // A versão de antes sai do caminho, mas continua guardada.
             if let Some(old) = before.map(name)
-                && self.dir.join(&old).exists()
+                && dir.join(&old).exists()
             {
-                let place = self.dir.join("antigos");
+                let place = dir.join("antigos");
                 fs::create_dir_all(&place)?;
-                fs::rename(self.dir.join(&old), place.join(old))?;
+                folders::rename(&dir.join(&old), &place.join(old))?;
             }
             Ok(())
         };
-        write().map_err(|e| format!("O modelo não foi salvo. {e}"))?;
-        self.catalog = Arc::new(Catalog::load(&self.dir));
+        write().map_err(|e| format!("O modelo não foi salvo. {}", folders::explain(&e)))?;
+        self.catalog = Arc::new(Catalog::load(&self.folders.templates()));
         Ok(raw)
     }
 
@@ -1247,7 +1263,9 @@ impl Models {
         {
             match answer.map(|path| fs::write(path, text)) {
                 Some(Ok(())) => self.good = Some("O modelo foi salvo no arquivo.".into()),
-                Some(Err(e)) => self.error = Some(format!("O arquivo não foi salvo. {e}")),
+                Some(Err(e)) => {
+                    self.error = Some(format!("O arquivo não foi salvo. {}", folders::explain(&e)))
+                }
                 None => {}
             }
             self.exporting = None;
@@ -1361,7 +1379,10 @@ impl Models {
         if export.show(ui, t).clicked() && self.exporting.is_none() {
             let picker = Picker::new(
                 ui.ctx(),
-                native::Ask::Save(format!("{}.json", file_name(&template.name))),
+                native::Ask::Save(
+                    format!("{}.json", folders::safe_name(&template.name)),
+                    self.folders.exports(),
+                ),
                 "Exportar modelo de ficha",
                 "Modelo de ficha",
                 "*.json",
@@ -1539,8 +1560,12 @@ mod tests {
     #[test]
     fn saving_makes_versions_and_importing_never_replaces() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("modelos");
-        let mut models = Models::new(folder.clone());
+        let folders = Folders {
+            root: dir.path().into(),
+        };
+        let folder = folders.templates();
+        let drafts = dir.path().join("rascunhos");
+        let mut models = Models::new(folders.clone(), drafts.clone());
         let first = models.write(blank()).unwrap();
         assert_eq!((first.id.as_str(), first.versao), ("meu-sistema", 1));
         let mut next = first.clone();
@@ -1564,11 +1589,11 @@ mod tests {
         changed.nome = "Sem salvar".into();
         models.open(changed, raw, HashSet::new());
         models.keep_draft();
-        let mut again = Models::new(folder.clone());
+        let mut again = Models::new(folders.clone(), drafts.clone());
         let draft = again.draft.take().unwrap();
         assert!(draft.dirty() && draft.raw.nome == "Sem salvar");
         assert!(draft.fixed.contains("forca"));
         again.keep_draft();
-        assert!(!folder.join(DRAFT).exists());
+        assert!(!drafts.join(DRAFT).exists());
     }
 }

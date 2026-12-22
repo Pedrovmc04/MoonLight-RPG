@@ -5,6 +5,7 @@
 
 pub mod dice;
 pub mod docs;
+pub mod folders;
 pub mod invite;
 pub mod library;
 pub mod light;
