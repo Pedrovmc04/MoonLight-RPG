@@ -6,7 +6,8 @@
 - `assets/fontes`: Grenze e Atkinson Hyperlegible, de github.com/google/fonts, com as
   licenças OFL. Para trocar, mude os arquivos e os nomes em `fonts.rs` e `build.rs`.
 - `assets/modelos`: a ficha das regras de 2024, feita só com o SRD 5.2.1 (o crédito fica em
-  Configurações, Sobre), e um segundo sistema mínimo, usado nos testes.
+  Configurações, Sobre), o
+  Lume, um sistema original e completo, e um sistema mínimo, usado nos testes.
 - `assets/srd-5.2.1.json`: monstros e magias extraídos do SRD 5.2.1, sob CC-BY-4.0. O texto foi
   reorganizado em campos, sem mudar as regras. O crédito fica em Configurações, Sobre.
 - `assets/marca`: `moonlight.ico` e `simbolo-app-512.png`. O `build.rs` embute os dois
@@ -25,6 +26,10 @@ tudo na pasta `dados` ao lado dele e não abre as salas do programa normal.
 O computador do mestre é a autoridade: `core/src/table.rs` valida cada ação, sorteia os
 dados e decide quem recebe cada mensagem. Ao mudar as mensagens de rede, aumente
 `VERSION` em `core/src/protocol.rs`.
+
+O mesmo vale para o que se vê e se ouve: `core/src/light.rs` faz as contas de luz e visão no
+computador do mestre, e só o resultado de cada jogador sai dele. O som é decodificado pelo
+Windows (`app/src/audio.rs`), a partir da memória, e segue o relógio do mestre.
 
 A conexão usa os servidores públicos do iroh (n0) para encontrar o mestre e para
 repassar os dados, criptografados, quando a conexão direta não é possível.

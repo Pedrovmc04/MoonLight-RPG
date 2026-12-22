@@ -24,8 +24,22 @@
 - **Ferramentas:** régua por trechos, áreas de magia, desenho, texto e sinal. Ctrl+Z e Ctrl+Y
   desfazem e refazem o que o mestre fez.
 - **Névoa:** o mestre cobre e revela com pincel, retângulo, círculo ou polígono.
+- **Luz e visão:** em "Configurar cena", ligue a visão e escolha a luz do ambiente. Com
+  "Paredes e portas", clique nos cantos para fazer paredes, janelas e portas, inclusive
+  secretas. "Luzes" põe tochas e lampiões. Em "Editar" no token, diga até onde ele enxerga no
+  escuro e se leva uma luz. "Ver como ele" mostra ao mestre o que aquele token alcança. O que
+  já foi visto fica na memória, mais apagado, sem mostrar quem está lá agora.
 - **Combate:** iniciativa em grupo ou manual, turnos, rodadas, dano, cura e condições com
   duração. Quem joga recebe um aviso na sua vez.
+- **Som:** na aba "Som", o mestre adiciona arquivos do computador (MP3, M4A, WAV ou FLAC)
+  e monta listas com repetição e transição. Todos ouvem o mesmo ponto da música, e cada um
+  escolhe o próprio volume. Use só o que você pode tocar para o grupo.
+- **Sorteios:** tabelas com pesos e subtabelas, macros que viram botões embaixo da conversa e
+  baralhos. Em um resultado de tabela, `{2d6}` vira uma rolagem. As cartas da mão só
+  aparecem para o dono; para o mestre, só a quantidade.
+- **Sistema da mesa:** na aba "Modelos de ficha", o mestre escolhe o sistema. Ele decide a
+  iniciativa, as condições e o modelo das fichas novas. O programa traz a quinta edição de
+  2024 e o Lume, um sistema original e curto.
 - **Monstros e magias:** 330 monstros e 339 magias do SRD 5.2.1, em inglês, como no original.
 - **Minhas fichas:** a ficha do jogador também fica no computador dele. O que ele mudar fora
   da sala aparece para o mestre aceitar ou recusar. Em outra mesa, entra uma cópia.
@@ -38,7 +52,8 @@ O jogador recebe só os documentos liberados, e só na memória: nada deles vai 
 dele, e os outros nem têm o título enviado. Mas quem já leu pode ter copiado o texto.
 
 O mapa segue a mesma regra: o jogador recebe só os pedaços já revelados, sem o arquivo
-original nem o nome dele. Tokens ocultos, vida escondida e cenas em preparo não são enviados.
+original nem o nome dele. Com a visão ligada, vale o mesmo para o que os tokens dele não
+alcançam, para paredes e portas secretas, e para quem está fora de vista. Tokens ocultos, vida escondida e cenas em preparo não são enviados.
 
 O mestre vê todos os sussurros, porque a conversa fica guardada no computador dele.
 O convite dá acesso à sala e contém endereços de rede do mestre: envie só a quem vai jogar.
@@ -51,14 +66,17 @@ arquivos a ninguém: o da sala também guarda a chave que dá endereço a ela.
 
 - `rooms\copias`: a sala como era, antes de o programa mudar o formato do arquivo.
 - `fichas`: as de "Minhas fichas", uma por arquivo.
-- `modelos`: crie esta pasta e ponha nela modelos de ficha seus.
+- `modelos`: os modelos de ficha que você criou ou importou.
 
 ## Modelos de ficha
 
-Um modelo é um arquivo JSON que diz quais campos existem, como se calculam e o que se rola.
-Comece por uma cópia de `assets/modelos/exemplo-minimo.json`, ponha em `modelos` e reabra o
-programa. A tela inicial avisa se houver erro no arquivo. Ao mudar um modelo já usado,
-aumente `versao`: cada ficha guarda a versão com que foi feita.
+Na tela inicial, o botão "Modelos de ficha" abre o editor. Comece um modelo novo ou faça uma
+cópia de um pronto. O editor confere tudo enquanto você escreve e mostra uma prévia que rola
+de verdade. Salvar uma mudança cria uma versão nova: as fichas prontas ficam como estão até
+você clicar em "Atualizar ficha", e o programa diz antes o que se perderia. Você também pode
+exportar um modelo e importar o de outra pessoa.
+
+O modelo é um arquivo JSON e não executa código. Para quem quiser editar à mão:
 
 - Tipos de campo: `texto`, `longo`, `numero`, `marca`, `escolha`, `dados`, `calculo` e `teste`.
 - Fórmulas: números inteiros, `+ - * /`, comparações, `min`, `max`, `se`, `escolha`, `soma`

@@ -6,7 +6,9 @@ os jogadores entram com um convite, sem conta e sem servidor para alugar.
 ![Mapa, combate e conversa na mesma janela](docs/tela.png)
 
 - Mapas com grade, tokens, névoa de guerra, medidas, áreas de magia e combate por turnos.
-- Fichas que calculam e rolam sozinhas, com modelos que você pode mudar.
+- Luz e visão: paredes, portas, tochas e o que cada personagem enxerga.
+- Músicas e efeitos em sincronia, tabelas de sorteio, macros e baralhos com mão secreta.
+- Fichas que calculam e rolam sozinhas, com um editor para criar o seu sistema.
 - Documentos do mestre, com a escolha de quem lê cada um.
 - Conversa, sussurros, dados e rolagens secretas.
 - Cada jogador recebe só o que pode ver.

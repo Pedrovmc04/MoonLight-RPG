@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "moonlight-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "image",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "moonlight-rpg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
