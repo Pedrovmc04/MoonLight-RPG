@@ -626,7 +626,32 @@ impl DeskView {
         let id = deck.id;
         t.raised_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(bold(&deck.name));
+            let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                if gm {
+                    if Btn::icon_only(Icon::Trash, "Apagar baralho")
+                        .show(ui, t)
+                        .clicked()
+                    {
+                        self.doomed = Some(Doomed::Deck(id, deck.name.clone()));
+                    }
+                    if Btn::icon_only(Icon::Pencil, "Editar baralho")
+                        .show(ui, t)
+                        .clicked()
+                    {
+                        let full = cx.host.and_then(|h| h.table(|t| t.deck(id).cloned()));
+                        self.deck = full.map(|d| DeckDraft {
+                            id: Some(id),
+                            name: d.name,
+                            open: d.open,
+                            cards: write_cards(&d.cards),
+                        });
+                    }
+                }
+                left(ui, |ui| {
+                    ui.add(Label::new(bold(&deck.name)).truncate());
+                });
+            });
             let text = format!("{} no monte, {} no descarte", deck.left, deck.discarded);
             hint(ui, t, &text);
             for (who, n) in &deck.others {
@@ -670,24 +695,6 @@ impl DeskView {
                 }
                 if Btn::new(Kind::Ghost, "Recolher tudo").show(ui, t).clicked() {
                     self.doomed = Some(Doomed::Gather(id, deck.name.clone()));
-                }
-                if Btn::icon_only(Icon::Pencil, "Editar baralho")
-                    .show(ui, t)
-                    .clicked()
-                {
-                    let full = cx.host.and_then(|h| h.table(|t| t.deck(id).cloned()));
-                    self.deck = full.map(|d| DeckDraft {
-                        id: Some(id),
-                        name: d.name,
-                        open: d.open,
-                        cards: write_cards(&d.cards),
-                    });
-                }
-                if Btn::icon_only(Icon::Trash, "Apagar baralho")
-                    .show(ui, t)
-                    .clicked()
-                {
-                    self.doomed = Some(Doomed::Deck(id, deck.name.clone()));
                 }
             });
             if deck.hand.is_empty() {
