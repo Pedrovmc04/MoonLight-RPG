@@ -353,8 +353,26 @@ impl Pen<'_> {
             if !field.help.is_empty() {
                 label.on_hover_text(&field.help);
             }
-            self.value(ui, field, row);
+            if row.is_some() || field.roll.is_none() {
+                self.value(ui, field, row);
+                return;
+            }
+            ui.horizontal(|ui| {
+                self.die(ui, field, row);
+                ui.vertical(|ui| self.value(ui, field, row));
+            });
         });
+    }
+
+    /// Botão de rolagem de um valor que se edita: a linha não pode ser o botão.
+    fn die(&mut self, ui: &mut Ui, field: &Field, row: Option<(&List, usize)>) {
+        if row.is_some() || field.roll.is_none() || !self.rights.roll {
+            return;
+        }
+        let label = format!("Rolar {}", self.full_name(field));
+        if Btn::icon_only(Icon::Die, &label).show(ui, self.t).clicked() {
+            self.asks.push(Ask::Roll(RollRef::Field(field.id.clone())));
+        }
     }
 
     fn full_name(&self, field: &Field) -> String {
@@ -366,7 +384,8 @@ impl Pen<'_> {
     }
 
     fn rolls(&self, field: &Field, row: Option<(&List, usize)>) -> bool {
-        row.is_none() && field.roll.is_some()
+        let fixed = matches!(field.kind, Kind::Calc { .. } | Kind::Test { .. });
+        fixed && row.is_none() && field.roll.is_some()
     }
 
     /// Nome à esquerda, valor à direita.
@@ -392,6 +411,7 @@ impl Pen<'_> {
                 } else {
                     self.value(ui, field, row);
                 }
+                self.die(ui, field, row);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if !matches!(field.kind, Kind::Check { .. }) {
                         let label = ui.add(Label::new(self.full_name(field)).truncate());

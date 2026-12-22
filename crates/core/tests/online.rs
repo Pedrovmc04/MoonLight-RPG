@@ -118,6 +118,17 @@ impl Seen {
     }
 }
 
+/// Porta que o mestre solta e pega de novo. Fica fora da faixa que o sistema sorteia, senão
+/// outro teste ao mesmo tempo pode ficar com ela no meio da queda.
+fn free_port() -> u16 {
+    loop {
+        let port = 20_000 + rand::random_range(0..20_000);
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 struct Room {
     rt: Runtime,
     dir: TempDir,
@@ -265,11 +276,7 @@ fn secrets_stay_secret_for_two_players() {
 
 #[test]
 fn players_come_back_by_themselves_without_losing_messages() {
-    let port = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fixed = NetMode::Loopback { port };
     let room = room();
     let (mut host, mut gm) = room.host(fixed);
@@ -853,9 +860,7 @@ fn sees_scene(sees: &Seen) -> SceneId {
 /// Visão, cartas e som juntos: Ana só escuta a rede, Bia joga, cai e volta.
 #[test]
 fn unseen_rooms_hands_and_songs_stay_with_the_gm() {
-    // Solta a porta antes de o mestre usá-la.
-    let free = || UdpSocket::bind("127.0.0.1:0")?.local_addr();
-    let port = free().unwrap().port();
+    let port = free_port();
     let fixed = NetMode::Loopback { port };
     let room = room();
     let (mut host, mut gm) = room.host(fixed);
@@ -984,11 +989,7 @@ fn unseen_rooms_hands_and_songs_stay_with_the_gm() {
 
 #[test]
 fn a_player_returns_in_the_middle_of_a_combat() {
-    let port = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fixed = NetMode::Loopback { port };
     let room = room();
     let (mut host, mut gm) = room.host(fixed);

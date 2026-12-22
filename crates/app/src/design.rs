@@ -289,6 +289,7 @@ impl Tokens {
         v.warn_fg_color = self.warn;
         v.selection.bg_fill = self.tint;
         v.selection.stroke = Stroke::new(line::STRONG, self.accent_text);
+        v.slider_trailing_fill = true;
         v.text_cursor.stroke.color = self.accent_text;
         for (w, fill, edge) in [
             (&mut v.widgets.noninteractive, self.surface, self.border),

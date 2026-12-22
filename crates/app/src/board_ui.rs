@@ -11,9 +11,8 @@ use moonlight_core::{
     light::{Ambient, Glow, Light, MAX_REACH, Sight, Wall, WallId, WallKind},
     model::{Action, PersonId, PlayerId},
     scene::{
-        AreaKind, Condition, FighterView, GridKind, Life, LifeRule, LifeView, Look,
-        MAX_MAP_BYTES, MAX_NAME, Pt, Scale, Scene, SceneId, Seed, Shape, Size, Token, TokenId, TokenView,
-        Unit,
+        AreaKind, Condition, FighterView, GridKind, Life, LifeRule, LifeView, Look, MAX_MAP_BYTES,
+        MAX_NAME, Pt, Scale, Scene, SceneId, Seed, Shape, Size, Token, TokenId, TokenView, Unit,
     },
     table::GmError,
 };
@@ -460,14 +459,7 @@ impl Board {
         self.vision_hint(ui, t, cx, out);
     }
 
-    fn wall_form(
-        &mut self,
-        ui: &mut Ui,
-        t: &Tokens,
-        wall: Wall,
-        cx: &Context,
-        out: &mut Vec<Ask>,
-    ) {
+    fn wall_form(&mut self, ui: &mut Ui, t: &Tokens, wall: Wall, cx: &Context, out: &mut Vec<Ask>) {
         let mut new = wall.clone();
         let kinds = [
             (WallKind::Wall, "Parede", "Par."),
@@ -504,11 +496,10 @@ impl Board {
             self.vision_hint(ui, t, cx, out);
             return;
         };
-        let stale = self
-            .forms
-            .light
-            .as_ref()
-            .is_none_or(|(saved, draft)| saved.id != now.id || (saved != &now && saved == draft));
+        let stale =
+            self.forms.light.as_ref().is_none_or(|(saved, draft)| {
+                saved.id != now.id || (saved != &now && saved == draft)
+            });
         if stale {
             self.forms.light = Some((now.clone(), now.clone()));
         }
@@ -1600,7 +1591,9 @@ impl Board {
             if let Some(yes) = confirm(ctx, t, &heading, detail, "Tirar mapa") {
                 let id = scene.id;
                 if yes && cx.gm(out, |t| t.set_map(id, None)).is_some() {
-                    out.push(Ask::Good("O mapa saiu da cena. Ctrl+Z traz de volta.".into()));
+                    out.push(Ask::Good(
+                        "O mapa saiu da cena. Ctrl+Z traz de volta.".into(),
+                    ));
                 }
                 self.forms.unmapping = None;
             }

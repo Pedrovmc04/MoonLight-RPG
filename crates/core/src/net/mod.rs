@@ -10,7 +10,7 @@ use iroh::{
     Endpoint, SecretKey,
     endpoint::{IdleTimeout, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
 };
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 pub use host::HostSession;
 pub use player::PlayerSession;
@@ -29,6 +29,17 @@ pub enum NetMode {
 }
 
 async fn bind(mode: NetMode, key: [u8; 32], alpns: Vec<Vec<u8>>) -> Result<Endpoint, String> {
+    // Quem fecha e reabre logo em seguida pode achar a porta ainda presa pelo sistema.
+    for _ in 0..10 {
+        if let Ok(endpoint) = bind_once(mode, key, alpns.clone()).await {
+            return Ok(endpoint);
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    bind_once(mode, key, alpns).await
+}
+
+async fn bind_once(mode: NetMode, key: [u8; 32], alpns: Vec<Vec<u8>>) -> Result<Endpoint, String> {
     let builder = match mode {
         NetMode::Internet => Endpoint::builder(presets::N0),
         NetMode::RelayOnly => Endpoint::builder(presets::N0).clear_ip_transports(),

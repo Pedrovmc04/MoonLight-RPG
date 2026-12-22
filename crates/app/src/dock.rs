@@ -21,6 +21,11 @@ pub enum Tab {
     /// Posição na biblioteca que vem com o programa.
     Monster(u16),
     Spell(u16),
+    /// Tabelas, macros e baralhos.
+    Desk,
+    Sound,
+    /// Modelos de ficha.
+    Models,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

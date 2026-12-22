@@ -3,6 +3,13 @@
 use std::path::Path;
 
 fn main() {
+    // O Media Foundation falta nas edições N do Windows: só é procurado quando há som.
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        for dll in ["mfplat.dll", "mfreadwrite.dll"] {
+            println!("cargo::rustc-link-arg=/DELAYLOAD:{dll}");
+        }
+        println!("cargo::rustc-link-arg=delayimp.lib");
+    }
     println!("cargo::rustc-check-cfg=cfg(has_symbol, has_fonts)");
     let assets = Path::new("../../assets");
     let all = |files: &[&str]| {

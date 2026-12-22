@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub enum HomeAction {
+    Models,
     Create(String),
     Open(PathBuf),
     Join {
@@ -177,6 +178,10 @@ impl Home {
             let sheets = Btn::new(Kind::Secondary, "Minhas fichas").icon(Icon::Person);
             if sheets.show(ui, t).clicked() {
                 action = Some(HomeAction::Library);
+            }
+            let models = Btn::icon_only(Icon::Table, "Modelos de ficha").kind(Kind::Secondary);
+            if models.show(ui, t).clicked() {
+                action = Some(HomeAction::Models);
             }
         });
         action
@@ -543,6 +548,20 @@ pub fn day_name(day: NaiveDate, today: NaiveDate) -> String {
 
 /// Página simples com botão de voltar, usada pelas configurações fora da mesa.
 pub fn page(ui: &mut Ui, t: &Tokens, content: impl FnOnce(&mut Ui)) -> bool {
+    page_in(ui, t, column, content)
+}
+
+/// Para telas com duas colunas.
+pub fn wide_page(ui: &mut Ui, t: &Tokens, content: impl FnOnce(&mut Ui)) -> bool {
+    page_in(ui, t, |area| area.shrink2(vec2(space::XL, 0.0)), content)
+}
+
+fn page_in(
+    ui: &mut Ui,
+    t: &Tokens,
+    column: impl Fn(Rect) -> Rect,
+    content: impl FnOnce(&mut Ui),
+) -> bool {
     CentralPanel::no_frame()
         .frame(
             Frame::new()

@@ -32,6 +32,17 @@ pub enum Request {
     Delete(SheetId),
     Decide(SheetId, u64, Vec<bool>),
     Open(SheetId),
+    /// Saber o que se perde antes de trocar de modelo.
+    Compare(SheetId, TemplateInfo),
+    /// Passar a ficha para este modelo.
+    Move(SheetId, String),
+}
+
+/// Uma troca de modelo esperando a resposta do mestre.
+pub struct Moving {
+    pub sheet: SheetId,
+    pub to: TemplateInfo,
+    pub lost: Vec<String>,
 }
 
 pub struct Context<'a> {
@@ -56,6 +67,7 @@ pub struct Sheets {
     panel: HashMap<(SheetId, String), SheetView>,
     choices: HashMap<u64, Vec<bool>>,
     deleting: Option<SheetId>,
+    pub moving: Option<Moving>,
 }
 
 fn player_name(people: &[Person], id: PlayerId) -> &str {
@@ -160,6 +172,7 @@ impl Sheets {
             });
         });
         self.ask_delete(ui, t, cx, &mut out);
+        self.ask_move(ui, t, cx, &mut out);
         out
     }
 
@@ -176,6 +189,26 @@ impl Sheets {
         // Em uma divisão estreita, o nome do modelo fica em uma linha própria.
         let narrow = ui.available_width() < 480.0;
         let name = Label::new(RichText::new(&template.name).color(t.muted)).truncate();
+        let reference = &room.sheet.template;
+        let newer = self.offered.iter().find(|o| {
+            cx.gm && o.reference.id == reference.id && o.reference.version > reference.version
+        });
+        if let Some(newer) = newer {
+            ui.horizontal_wrapped(|ui| {
+                message(
+                    ui,
+                    Icon::Alert,
+                    t.warn,
+                    "O modelo desta ficha tem uma versão nova.",
+                );
+                if Btn::new(Kind::Secondary, "Atualizar ficha")
+                    .show(ui, t)
+                    .clicked()
+                {
+                    out.push(Request::Compare(id, newer.clone()));
+                }
+            });
+        }
         let name = if narrow {
             ui.add(name);
             None
@@ -219,6 +252,20 @@ impl Sheets {
             if owner != room.owner {
                 out.push(Request::Assign(id, owner));
             }
+            let others = self
+                .offered
+                .iter()
+                .filter(|o| o.reference.id != reference.id);
+            ComboBox::from_id_salt(("template", id))
+                .selected_text("Trocar modelo")
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for other in others {
+                        if ui.selectable_label(false, &other.name).clicked() {
+                            out.push(Request::Compare(id, other.clone()));
+                        }
+                    }
+                });
             let delete = Btn::icon_only(Icon::Trash, "Apagar ficha");
             if delete.show(ui, t).clicked() {
                 self.deleting = Some(id);
@@ -238,6 +285,35 @@ impl Sheets {
             self.deleting = None;
             if yes {
                 out.push(Request::Delete(id));
+            }
+        }
+    }
+
+    fn ask_move(&mut self, ui: &Ui, t: &Tokens, cx: &Context, out: &mut Vec<Request>) {
+        let Some(moving) = self.moving.as_ref().filter(|_| cx.gm) else {
+            return;
+        };
+        let name = self.name(moving.sheet).unwrap_or("ficha").to_owned();
+        let heading = format!("Passar “{name}” para “{}”?", moving.to.name);
+        let detail = if moving.lost.is_empty() {
+            "Tudo que está preenchido continua.".to_owned()
+        } else {
+            let some = moving.lost.iter().take(12).cloned().collect::<Vec<_>>();
+            let more = moving.lost.len() - some.len();
+            let more = if more > 0 {
+                format!(" e mais {more}")
+            } else {
+                String::new()
+            };
+            format!(
+                "Estes valores não existem no modelo novo e somem: {}{more}.",
+                some.join(", ")
+            )
+        };
+        if let Some(yes) = confirm(ui.ctx(), t, &heading, &detail, "Passar ficha") {
+            let moving = self.moving.take();
+            if let Some(moving) = moving.filter(|_| yes) {
+                out.push(Request::Move(moving.sheet, moving.to.reference.id));
             }
         }
     }

@@ -449,7 +449,8 @@ impl Lens<'_> {
         let thick = (way.length() * 0.12).clamp(3.0, 9.0);
         let dark = Stroke::new(thick + 3.0, Color32::from_black_alpha(200));
         self.painter.line_segment([a, end], dark);
-        self.painter.line_segment([a, end], Stroke::new(thick, wood));
+        self.painter
+            .line_segment([a, end], Stroke::new(thick, wood));
         if hot || icon.is_some() {
             self.badge(a + way / 2.0, icon.unwrap_or(Icon::Door));
         }
@@ -457,9 +458,7 @@ impl Lens<'_> {
 
     pub fn lamp(&self, grid: &Grid, light: &Light, chosen: bool) {
         let at = self.at(point(light.at));
-        let long = |tenths: u16| {
-            f32::from(tenths) / 10.0 * grid.side() as f32 * self.camera.zoom
-        };
+        let long = |tenths: u16| f32::from(tenths) / 10.0 * grid.side() as f32 * self.camera.zoom;
         let ink = Color32::from_rgb(255, 214, 110);
         if light.on || chosen {
             for (reach, width) in [(light.glow.bright, 2.0), (light.glow.dim, 1.0)] {

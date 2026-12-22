@@ -708,16 +708,16 @@ impl Table {
         self.announce_scenes();
     }
 
-    /// Versão mais nova do modelo de uma ficha, se houver, e o que se perderia na troca.
-    pub fn newer_template(&self, id: SheetId) -> Option<(u32, Vec<String>)> {
-        let (template, _, lost) = self.renewed(id)?;
-        Some((template.version, lost))
+    /// O que a ficha perderia ao passar para a versão mais nova de um modelo, o dela ou
+    /// outro. `None` se ela já está nele.
+    pub fn lost_in_template(&self, id: SheetId, to: &str) -> Option<Vec<String>> {
+        Some(self.moved(id, to)?.2)
     }
 
-    fn renewed(&self, id: SheetId) -> Option<(Arc<Template>, Sheet, Vec<String>)> {
+    fn moved(&self, id: SheetId, to: &str) -> Option<(Arc<Template>, Sheet, Vec<String>)> {
         let sheet = &self.sheets.get(&id)?.sheet;
-        let newest = self.catalog.latest(&sheet.template.id)?;
-        if newest.version <= sheet.template.version {
+        let newest = self.catalog.latest(to)?;
+        if newest.id == sheet.template.id && newest.version <= sheet.template.version {
             return None;
         }
         let old = &self.templates[&sheet.template];
@@ -725,9 +725,9 @@ impl Table {
         Some((newest.clone(), next, lost))
     }
 
-    /// Passa a ficha para a versão mais nova do modelo dela.
-    pub fn renew_sheet(&mut self, id: SheetId) -> Result<(), GmError> {
-        let (template, sheet, _) = self.renewed(id).ok_or(GmError::UnknownTemplate)?;
+    /// Passa a ficha para a versão mais nova deste modelo. O que os dois têm em comum fica.
+    pub fn move_sheet(&mut self, id: SheetId, to: &str) -> Result<(), GmError> {
+        let (template, sheet, _) = self.moved(id, to).ok_or(GmError::UnknownTemplate)?;
         self.keep_template(&template)
             .map_err(|_| GmError::UnknownTemplate)?;
         let mut room = self.sheets[&id].clone();

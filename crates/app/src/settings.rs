@@ -38,6 +38,9 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// `None` acompanha o monitor.
     pub fps_limit: Option<u32>,
+    /// Volumes de 0 a 1.
+    pub music: f32,
+    pub effects: f32,
     pub player_name: String,
     pub joined: Vec<JoinedRoom>,
     /// Abas de cada sala, da usada por último para a mais antiga.
@@ -56,6 +59,8 @@ impl Default for Settings {
             compact: false,
             reduce_motion: false,
             fps_limit: None,
+            music: 0.6,
+            effects: 0.8,
             player_name: String::new(),
             joined: Vec::new(),
             layouts: Vec::new(),
@@ -93,6 +98,8 @@ impl Settings {
         self.font_size = self.font_size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
         self.scale = self.scale.clamp(SCALES[0], SCALES[SCALES.len() - 1]);
         self.fps_limit = self.fps_limit.map(|f| f.clamp(10, 1000));
+        self.music = self.music.clamp(0.0, 1.0);
+        self.effects = self.effects.clamp(0.0, 1.0);
         if self.light.is_dark() {
             self.light = Self::default().light;
         }

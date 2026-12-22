@@ -8,9 +8,9 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Align2, Area, CentralPanel, CornerRadius, CursorIcon, Frame, Id, Label, Layout,
-    Margin, Order, Panel, Popup, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
-    TextStyle, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    self, Align, Align2, Area, CentralPanel, ComboBox, CornerRadius, CursorIcon, Frame, Id, Label,
+    Layout, Margin, Order, Panel, Popup, Rect, RichText, Role, ScrollArea, Sense, Stroke,
+    StrokeKind, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use moonlight_core::{
     library::Library,
@@ -26,18 +26,36 @@ use crate::{
     chat::{Chat, ChatAction, Viewer},
     combat::{self, Extras},
     design::{COLUMN, DIALOG, Tokens, line, radius, space},
+    desk::DeskView,
     dock::{Dock, Node, Pane, Side, Tab},
     documents::{self, Documents, NewDoc},
     files::{self, Click, Files},
     icons::{self, Icon},
+    models::Models,
     native::{Ask, Picker, file_name},
     settings::Settings,
     settings_view,
-    sheets::{self, NewSheet, Request, Sheets},
+    sheets::{self, Moving, NewSheet, Request, Sheets},
+    sound_view::SoundView,
     widgets::{
         Btn, Kind, avatar, bold, confirm, empty_state, focus_ring, inline_icon, message, title,
     },
 };
+
+/// Não é uma função porque só empresta alguns campos da sala, e os outros seguem livres.
+macro_rules! board_context {
+    ($room:expr) => {
+        board::Context {
+            host: match &$room.session {
+                Session::Host(host) => Some(host),
+                Session::Player { .. } => None,
+            },
+            people: &$room.people,
+            sheets: &$room.sheets,
+            connected: $room.is_gm() || $room.status == Status::Connected,
+        }
+    };
+}
 
 const NOTICE_TIME: Duration = Duration::from_secs(10);
 /// Abaixo desta largura, o painel esquerdo se recolhe sozinho.
@@ -87,6 +105,8 @@ pub struct Room {
     chat: Chat,
     board: Board,
     extras: Extras,
+    desk: DeskView,
+    sound: SoundView,
     docs: Documents,
     sheets: Sheets,
     files: Files,
@@ -158,6 +178,8 @@ impl Room {
             chat: Chat::default(),
             board: Board::default(),
             extras: Extras::default(),
+            desk: DeskView::default(),
+            sound: SoundView::default(),
             docs: Documents::default(),
             sheets: Sheets::default(),
             files: Files::default(),
@@ -199,6 +221,20 @@ impl Room {
                 }
                 Session::Player { session, .. } => session.want_image(id),
             }
+        }
+        for id in self.sound.take_wanted() {
+            match &self.session {
+                Session::Host(host) => {
+                    let bytes = host.table(|t| t.sound_bytes(id)).ok().flatten();
+                    self.sound.arrived(id, bytes.map(Into::into));
+                }
+                Session::Player { session, .. } => session.want_sound(id),
+            }
+        }
+        if self.is_gm() {
+            let cx = board_context!(self);
+            let asks = self.sound.poll(ctx, &cx);
+            self.board_asks(asks);
         }
         self.docs.images.poll(ctx);
         for id in self.docs.images.take_wanted() {
@@ -257,6 +293,8 @@ impl Room {
                     // Fora da sala, o que era do mestre sai da memória.
                     self.docs.clear();
                     self.board.clear();
+                    self.desk.clear();
+                    self.sound.clear();
                 }
                 self.status = status;
             }
@@ -381,6 +419,13 @@ impl Room {
             }
             Event::Tile { map, index, bytes } => self.board.tile(ctx, map, index, bytes),
             Event::Ping { at, name } => self.board.pinged(at, name),
+            Event::Desk(desk) => self.desk.received(desk),
+            Event::Deck(deck) => self.desk.deck(deck),
+            Event::Records(records) => self.sound.records(records),
+            Event::Music(music) => self.sound.music(ctx, music),
+            Event::Effect { id, at } => self.sound.effect(ctx, id, at),
+            Event::Sound { id, bytes } => self.sound.arrived(id, bytes),
+            Event::Clock(offset) => self.sound.clock(offset),
         }
     }
 
@@ -473,7 +518,9 @@ impl Room {
         t: &Tokens,
         settings: &mut Settings,
         library: &Library,
+        models: &mut Models,
     ) -> bool {
+        self.sound.volume(settings);
         let width = ui.available_width();
         let narrow = width < NARROW;
         if narrow != self.was_narrow {
@@ -505,7 +552,7 @@ impl Room {
             .frame(Frame::new().fill(t.bg))
             .show(ui, |ui| {
                 self.show_notices(ui, t);
-                self.browser(ui, t, settings);
+                self.browser(ui, t, settings, models);
             });
         self.ask_remove(ui, t);
         self.ask_new(ui, t);
@@ -729,6 +776,17 @@ impl Room {
                     self.gm_act(|h| h.table(|t| t.decide(id, draft, &accept).map(|_| ())));
                 }
                 Request::Open(id) => self.dock.open(Tab::Sheet(id)),
+                Request::Compare(sheet, to) => {
+                    // O que ainda está no campo entra na conta.
+                    for action in self.sheets.flush(|_| false, false) {
+                        self.act(action);
+                    }
+                    if let Session::Host(host) = &self.session {
+                        let lost = host.table(|t| t.lost_in_template(sheet, &to.reference.id));
+                        self.sheets.moving = lost.map(|lost| Moving { sheet, to, lost });
+                    }
+                }
+                Request::Move(id, to) => self.gm_act(|h| h.table(|t| t.move_sheet(id, &to))),
             }
         }
     }
@@ -793,6 +851,9 @@ impl Room {
     }
 
     fn chat_panel(&mut self, ui: &mut Ui, t: &Tokens) {
+        if let Some(action) = self.desk.bar(ui, t, self.connected()) {
+            self.act(action);
+        }
         let viewer = Viewer {
             you: self.you,
             people: &self.people,
@@ -876,7 +937,7 @@ impl Room {
         }
     }
 
-    fn browser(&mut self, ui: &mut Ui, t: &Tokens, settings: &mut Settings) {
+    fn browser(&mut self, ui: &mut Ui, t: &Tokens, settings: &mut Settings, models: &mut Models) {
         let area = ui.max_rect();
         let mut places = Vec::new();
         let mut root = std::mem::replace(&mut self.dock.root, Dock::default().root);
@@ -921,7 +982,7 @@ impl Room {
                             message(ui, Icon::Alert, t.error, bold(why).color(t.error));
                         }
                         if let Some(tab) = pane.shown() {
-                            ui.push_id(tab, |ui| self.content(ui, t, tab, settings));
+                            ui.push_id(tab, |ui| self.content(ui, t, tab, settings, models));
                         }
                     });
                 drop = drop.or_else(|| self.drop_on_body(ui, t, &pane, body));
@@ -930,20 +991,19 @@ impl Room {
         self.finish_drag(ui, t, drop);
     }
 
-    fn content(&mut self, ui: &mut Ui, t: &Tokens, tab: Tab, settings: &mut Settings) {
+    fn content(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        tab: Tab,
+        settings: &mut Settings,
+        models: &mut Models,
+    ) {
         self.unseen.remove(&tab);
         match tab {
             Tab::Scene => self.scene_tab(ui, t),
             Tab::Combat | Tab::Encounters | Tab::Library | Tab::Monster(_) | Tab::Spell(_) => {
-                let cx = board::Context {
-                    host: match &self.session {
-                        Session::Host(host) => Some(host),
-                        Session::Player { .. } => None,
-                    },
-                    people: &self.people,
-                    sheets: &self.sheets,
-                    connected: self.is_gm() || self.status == Status::Connected,
-                };
+                let cx = board_context!(self);
                 let (extras, board) = (&mut self.extras, &mut self.board);
                 let asks = match tab {
                     Tab::Combat => extras.combat(ui, t, board, &cx),
@@ -951,6 +1011,23 @@ impl Room {
                     Tab::Library => extras.library(ui, t, board, &cx),
                     _ => extras.entry(ui, t, tab, board, &cx),
                 };
+                self.board_asks(asks);
+            }
+            Tab::Desk => {
+                let cx = board_context!(self);
+                let asks = self.desk.show(ui, t, &cx);
+                // O resultado sai na conversa.
+                self.chat_open |= asks.iter().any(|a| {
+                    matches!(
+                        a,
+                        BoardAsk::Act(Action::RollTable { .. } | Action::RunMacro(_))
+                    )
+                });
+                self.board_asks(asks);
+            }
+            Tab::Sound => {
+                let cx = board_context!(self);
+                let asks = self.sound.show(ui, t, settings, &cx);
                 self.board_asks(asks);
             }
             Tab::Players if self.is_gm() => self.players_tab(ui, t),
@@ -982,7 +1059,8 @@ impl Room {
                     self.good_notice(text.into());
                 }
             }
-            Tab::Sheet(_) | Tab::Party | Tab::Players => {
+            Tab::Models if self.is_gm() => self.models_tab(ui, t, models),
+            Tab::Sheet(_) | Tab::Party | Tab::Players | Tab::Models => {
                 let gm = self.is_gm();
                 let mut mode = self.chat.mode;
                 let mut cx = sheets::Context {
@@ -1001,6 +1079,43 @@ impl Room {
                 self.chat.mode = mode;
                 self.requests(requests);
             }
+        }
+    }
+
+    /// O sistema da mesa e o editor de modelos.
+    fn models_tab(&mut self, ui: &mut Ui, t: &Tokens, models: &mut Models) {
+        if !models.editing() {
+            let now = self.board.list.system.clone();
+            let mut system = now.clone();
+            let name = |id: &str| {
+                let found = self.sheets.offered.iter().find(|o| o.reference.id == id);
+                found.map_or("Outro sistema", |o| o.name.as_str())
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bold("Sistema desta mesa"));
+                ComboBox::from_id_salt("system")
+                    .selected_text(name(&system))
+                    .width(260.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for offer in &self.sheets.offered {
+                            let id = offer.reference.id.clone();
+                            ui.selectable_value(&mut system, id, &offer.name);
+                        }
+                    });
+            });
+            let text = "Decide a iniciativa, as condições e o modelo que já vem escolhido em fichas novas. Um combate em andamento continua como começou.";
+            ui.add(Label::new(RichText::new(text).color(t.muted)).wrap());
+            ui.add_space(space::M);
+            if system != now {
+                self.gm_act(|h| h.table(|t| t.set_system(&system)));
+            }
+        }
+        if models.show(ui, t).changed {
+            self.gm_act(|h| {
+                h.table(|t| t.set_catalog(models.catalog.clone()));
+                Ok(())
+            });
         }
     }
 
@@ -1025,6 +1140,9 @@ impl Room {
             Tab::Library if self.is_gm() => "Monstros e magias".into(),
             Tab::Library => "Magias".into(),
             Tab::Monster(_) | Tab::Spell(_) => combat::entry_name(tab).unwrap_or("Vazio").into(),
+            Tab::Desk => "Sorteios".into(),
+            Tab::Sound => "Som".into(),
+            Tab::Models => "Modelos de ficha".into(),
             Tab::Players => "Jogadores".into(),
             Tab::Settings => "Configurações".into(),
             Tab::Doc(id) => self.docs.title(id).unwrap_or("Documento").into(),
@@ -1075,6 +1193,15 @@ impl Room {
                         response.rect
                     });
                     rects.push(shown.inner);
+                }
+                // A aba que acabou de abrir pode estar fora da faixa visível.
+                let id = Id::unique(("shown-tab", pane.id));
+                let now = pane.shown();
+                if ui.data(|d| d.get_temp::<Option<Tab>>(id)) != Some(now) {
+                    ui.data_mut(|d| d.insert_temp(id, now));
+                    if let Some(rect) = rects.get(pane.active) {
+                        ui.scroll_to_rect(*rect, None);
+                    }
                 }
             });
             strip = shown.inner_rect;
@@ -1153,12 +1280,18 @@ impl Room {
         for tab in [
             Tab::Combat,
             Tab::Encounters,
+            Tab::Desk,
+            Tab::Sound,
             Tab::Library,
             Tab::Party,
+            Tab::Models,
             Tab::Players,
             Tab::Settings,
         ] {
-            let open_to_all = matches!(tab, Tab::Combat | Tab::Library | Tab::Settings);
+            let open_to_all = matches!(
+                tab,
+                Tab::Combat | Tab::Library | Tab::Settings | Tab::Desk | Tab::Sound
+            );
             if !open_to_all && !self.is_gm() {
                 continue;
             }
@@ -1436,6 +1569,9 @@ fn tab_icon(tab: Tab) -> Icon {
         Tab::Combat => Icon::Swords,
         Tab::Encounters => Icon::Group,
         Tab::Library | Tab::Monster(_) | Tab::Spell(_) => Icon::Book,
+        Tab::Desk => Icon::Cards,
+        Tab::Sound => Icon::Music,
+        Tab::Models => Icon::Table,
         Tab::Players => Icon::People,
         Tab::Settings => Icon::Sliders,
         Tab::Doc(_) => Icon::Document,
@@ -1620,6 +1756,7 @@ mod tests {
         ctx: egui::Context,
         settings: Settings,
         library: Library,
+        models: Models,
         at: Pos2,
     }
 
@@ -1644,7 +1781,8 @@ mod tests {
             self.room.poll(&ctx, &mut self.library);
             let t = self.settings.light.tokens();
             let mut out = ctx.run_ui(input, |ui| {
-                self.room.show(ui, &t, &mut self.settings, &self.library);
+                let (settings, library) = (&mut self.settings, &self.library);
+                self.room.show(ui, &t, settings, library, &mut self.models);
             });
             out.textures_delta.clear();
         }
@@ -1713,6 +1851,7 @@ mod tests {
             ctx,
             settings,
             library: Library::load(&dir.join("fichas")),
+            models: Models::new(dir.join("modelos")),
             at: Pos2::ZERO,
         }
     }

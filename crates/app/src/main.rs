@@ -2,12 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod board;
 mod board_ui;
 mod brand;
 mod chat;
 mod combat;
 mod design;
+mod desk;
 mod dock;
 mod documents;
 mod files;
@@ -18,6 +20,7 @@ mod images;
 mod library_view;
 mod map;
 mod markdown;
+mod models;
 mod native;
 mod room;
 mod scene;
@@ -25,6 +28,7 @@ mod settings;
 mod settings_view;
 mod sheet_view;
 mod sheets;
+mod sound_view;
 mod widgets;
 
 use std::path::PathBuf;

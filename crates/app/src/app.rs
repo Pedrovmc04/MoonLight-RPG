@@ -11,7 +11,6 @@ use moonlight_core::{
     invite::Invite,
     library::Library,
     net::{HostSession, NetMode, PlayerSession},
-    sheet::catalog::Catalog,
 };
 use tokio::runtime::Runtime;
 
@@ -19,6 +18,7 @@ use crate::{
     design, fonts,
     home::{self, Home, HomeAction},
     library_view::LibraryView,
+    models::Models,
     room::Room,
     settings::{JoinedRoom, Settings, load_identity},
     settings_view,
@@ -31,6 +31,7 @@ enum Screen {
     Home,
     Settings,
     Library(Box<LibraryView>),
+    Models,
     Room(Box<Room>),
 }
 
@@ -40,7 +41,7 @@ pub struct MoonlightApp {
     home: Home,
     library: Library,
     /// Modelos de ficha, os do programa e os da pasta.
-    catalog: Arc<Catalog>,
+    models: Models,
     /// Convite usado para entrar, guardado na lista quando a entrada dá certo.
     joining: Option<(Invite, String)>,
     dir: PathBuf,
@@ -62,13 +63,13 @@ impl MoonlightApp {
         fonts::install(ctx);
         design::apply(ctx, &settings);
         let mut home = Home::new(dir.join("rooms"));
-        let catalog = Catalog::load(&dir.join("modelos"));
-        home.problems.clone_from(&catalog.problems);
+        let models = Models::new(dir.join("modelos"));
+        home.problems.clone_from(&models.catalog.problems);
         Ok(Self {
             screen: Screen::Home,
             home,
             library: Library::load(&dir.join("fichas")),
-            catalog: Arc::new(catalog),
+            models,
             joining: None,
             dir,
             identity,
@@ -85,6 +86,8 @@ impl MoonlightApp {
         self.screen = Screen::Home;
         self.joining = None;
         self.home.refresh();
+        let problems = &self.models.catalog.problems;
+        self.home.problems.clone_from(problems);
     }
 
     /// Grava o que a tela atual ainda tem por salvar.
@@ -95,7 +98,7 @@ impl MoonlightApp {
                 self.settings.save_layout(&room.key, &room.dock);
             }
             Screen::Library(view) => view.save(&mut self.library),
-            Screen::Home | Screen::Settings => {}
+            Screen::Home | Screen::Settings | Screen::Models => {}
         }
     }
 
@@ -103,7 +106,7 @@ impl MoonlightApp {
         let repaint = ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint.request_repaint());
         let rt = self.runtime.handle().clone();
-        let catalog = self.catalog.clone();
+        let catalog = self.models.catalog.clone();
         self.home.error = None;
         let opened = match action {
             HomeAction::Settings => {
@@ -112,6 +115,10 @@ impl MoonlightApp {
             }
             HomeAction::Library => {
                 self.screen = Screen::Library(Box::default());
+                return;
+            }
+            HomeAction::Models => {
+                self.screen = Screen::Models;
                 return;
             }
             HomeAction::Join { invite, text, name } => {
@@ -230,9 +237,17 @@ impl eframe::App for MoonlightApp {
                 });
             }
             Screen::Library(view) => {
-                back = view.show(ui, &t, &mut self.library, &self.catalog);
+                back = view.show(ui, &t, &mut self.library, &self.models.catalog);
             }
-            Screen::Room(room) => back = room.show(ui, &t, &mut self.settings, &self.library),
+            Screen::Models => {
+                back = home::wide_page(ui, &t, |ui| {
+                    self.models.show(ui, &t);
+                });
+            }
+            Screen::Room(room) => {
+                let (settings, library) = (&mut self.settings, &self.library);
+                back = room.show(ui, &t, settings, library, &mut self.models);
+            }
         }
         if back {
             self.go_home();
@@ -248,6 +263,7 @@ impl eframe::App for MoonlightApp {
 
     fn on_exit(&mut self) {
         self.close_screen();
+        self.models.keep_draft();
         if self.settings != self.applied {
             self.unsaved_since = Some(Instant::now());
         }

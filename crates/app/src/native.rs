@@ -11,12 +11,14 @@ use eframe::egui::Context;
 #[derive(Debug, Clone)]
 pub enum Ask {
     Open,
+    /// Um ou mais arquivos.
+    Many,
     /// Com o nome sugerido.
     Save(String),
 }
 
 /// Uma pergunta em aberto. Guarde e consulte a cada quadro.
-pub struct Picker(Receiver<Option<PathBuf>>);
+pub struct Picker(Receiver<Vec<PathBuf>>);
 
 impl Picker {
     /// `extensions` separadas por ponto e vírgula, como `*.png;*.jpg`.
@@ -38,10 +40,15 @@ impl Picker {
 
     /// `None` enquanto a janela está aberta; `Some(None)` se a pessoa desistiu.
     pub fn answer(&self) -> Option<Option<PathBuf>> {
+        Some(self.answers()?.into_iter().next())
+    }
+
+    /// Todos os escolhidos; vazio se a pessoa desistiu.
+    pub fn answers(&self) -> Option<Vec<PathBuf>> {
         match self.0.try_recv() {
-            Ok(path) => Some(path),
+            Ok(paths) => Some(paths),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(None),
+            Err(TryRecvError::Disconnected) => Some(Vec::new()),
         }
     }
 }
@@ -65,15 +72,16 @@ mod system {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
-        OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
     use super::Ask;
 
-    const PATH_MAX: usize = 4096;
+    /// Cabe uma escolha de centenas de arquivos.
+    const PATH_MAX: usize = 32_768;
 
-    pub fn pick(ask: &Ask, title: &str, kind: &str, extensions: &str) -> Option<PathBuf> {
+    pub fn pick(ask: &Ask, title: &str, kind: &str, extensions: &str) -> Vec<PathBuf> {
         let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
         // Pares de nome e padrão, com um zero a mais no fim.
         let filter = wide(&format!("{kind} ({extensions})\0{extensions}\0"));
@@ -97,6 +105,7 @@ mod system {
             lpstrDefExt: extension.as_ptr(),
             Flags: match ask {
                 Ask::Open => common | OFN_FILEMUSTEXIST,
+                Ask::Many => common | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT,
                 Ask::Save(_) => common | OFN_OVERWRITEPROMPT,
             },
             ..Default::default()
@@ -105,22 +114,32 @@ mod system {
         // o fim da função, e `nMaxFile` é o tamanho real de `file`.
         let chosen = unsafe {
             match ask {
-                Ask::Open => GetOpenFileNameW(&mut request),
+                Ask::Open | Ask::Many => GetOpenFileNameW(&mut request),
                 Ask::Save(_) => GetSaveFileNameW(&mut request),
             }
         };
         if chosen == 0 {
-            return None;
+            return Vec::new();
         }
-        let end = file.iter().position(|u| *u == 0)?;
-        Some(OsString::from_wide(&file[..end]).into())
+        let parts = file.split(|u| *u == 0).take_while(|p| !p.is_empty());
+        let mut parts = parts.map(|p| PathBuf::from(OsString::from_wide(p)));
+        let Some(first) = parts.next() else {
+            return Vec::new();
+        };
+        // Com vários, o primeiro é a pasta e os outros são os nomes. Nos outros casos, o
+        // que vem depois do zero é sobra do nome sugerido.
+        let names: Vec<_> = match ask {
+            Ask::Many => parts.map(|name| first.join(name)).collect(),
+            _ => Vec::new(),
+        };
+        if names.is_empty() { vec![first] } else { names }
     }
 }
 
 #[cfg(not(windows))]
 mod system {
-    pub fn pick(_: &super::Ask, _: &str, _: &str, _: &str) -> Option<std::path::PathBuf> {
-        None
+    pub fn pick(_: &super::Ask, _: &str, _: &str, _: &str) -> Vec<std::path::PathBuf> {
+        Vec::new()
     }
 }
 

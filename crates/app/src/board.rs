@@ -722,7 +722,8 @@ impl Board {
             whole(point(from) + way.normalized() * cells * side)
         };
         if response.dragged_by(main) || response.drag_stopped_by(main) {
-            let corner = matches!(self.tool, Tool::Wall(_)).then(|| self.corner(ui, &grid, at, slack));
+            let corner =
+                matches!(self.tool, Tool::Wall(_)).then(|| self.corner(ui, &grid, at, slack));
             match &mut self.drag {
                 Some(Drag::Tokens { to, .. } | Drag::Box { to, .. }) => *to = at,
                 Some(Drag::Area { from, to }) => {

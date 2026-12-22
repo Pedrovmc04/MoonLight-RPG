@@ -129,7 +129,10 @@ impl Extras {
                 ui.horizontal_wrapped(|ui| add_buttons(ui, t, board, cx, scene, &mut out));
             }
             if combat.waiting {
-                let text = format!("Rodada nova: todos rolam {} de novo.", combat.label.to_lowercase());
+                let text = format!(
+                    "Rodada nova: todos rolam {} de novo.",
+                    combat.label.to_lowercase()
+                );
                 message(ui, Icon::Die, t.accent_text, text);
             }
             ui.add_space(space::S);
