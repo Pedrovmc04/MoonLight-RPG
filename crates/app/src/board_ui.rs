@@ -8,10 +8,11 @@ use eframe::egui::{
 };
 use moonlight_core::{
     docs::MAX_IMAGE_BYTES,
+    light::{Ambient, Glow, Light, MAX_REACH, Sight, Wall, WallId, WallKind},
     model::{Action, PersonId, PlayerId},
     scene::{
-        AreaKind, CONDITIONS, Condition, FighterView, GridKind, Life, LifeRule, LifeView, Look,
-        MAX_MAP_BYTES, MAX_NAME, Pt, Scene, SceneId, Seed, Shape, Size, Token, TokenId, TokenView,
+        AreaKind, Condition, FighterView, GridKind, Life, LifeRule, LifeView, Look,
+        MAX_MAP_BYTES, MAX_NAME, Pt, Scale, Scene, SceneId, Seed, Shape, Size, Token, TokenId, TokenView,
         Unit,
     },
     table::GmError,
@@ -49,7 +50,18 @@ pub struct Paint {
     pub reveal: bool,
     /// Diâmetro do pincel da névoa, em casas.
     pub brush: f32,
+    /// Portas novas nascem secretas.
+    pub secret_door: bool,
+    pub glow: Glow,
 }
+
+/// Alcances em décimos de casa.
+const GLOWS: [(&str, u16, u16); 4] = [
+    ("Vela", 10, 20),
+    ("Tocha", 40, 80),
+    ("Lampião", 60, 120),
+    ("Clarão", 120, 240),
+];
 
 impl Default for Paint {
     fn default() -> Self {
@@ -58,6 +70,11 @@ impl Default for Paint {
             secret: false,
             reveal: true,
             brush: 3.0,
+            secret_door: false,
+            glow: Glow {
+                bright: GLOWS[1].1,
+                dim: GLOWS[1].2,
+            },
         }
     }
 }
@@ -75,6 +92,9 @@ pub struct Forms {
     naming_scene: Option<String>,
     configuring: bool,
     deleting: Option<Scene>,
+    unmapping: Option<Scene>,
+    unwalling: Option<Scene>,
+    light: Option<(Light, Light)>,
     /// Cópia em edição e o original de quando ela foi feita.
     scene: Option<(Scene, Scene)>,
     token: Option<(Token, Token)>,
@@ -276,6 +296,9 @@ impl Board {
                     "Névoa de guerra",
                     Tool::Fog(Brush::Round),
                 );
+                let wall = Tool::Wall(Some(WallKind::Wall));
+                tool(ui, self, Icon::Wall, "Paredes e portas", wall);
+                tool(ui, self, Icon::Lamp, "Luzes", Tool::Light);
                 let back = Btn::icon_only(Icon::Undo, "Desfazer (Ctrl+Z)");
                 if back.enabled(self.list.can_undo).show(ui, t).clicked() {
                     cx.gm(out, |t| t.undo());
@@ -288,6 +311,13 @@ impl Board {
             let fit = Btn::icon_only(Icon::Fit, "Ver o mapa inteiro");
             if fit.show(ui, t).clicked() {
                 self.fit();
+            }
+            if let Some(name) = self.peeking.map(|id| self.token_name(id).to_owned()) {
+                let label = format!("Vendo como {name}");
+                let back = Btn::new(Kind::Primary, &label).icon(Icon::Eye).show(ui, t);
+                if back.on_hover_text("Voltar à visão do mestre").clicked() {
+                    self.peek(None, cx);
+                }
             }
         });
     }
@@ -351,6 +381,8 @@ impl Board {
                     }
                 });
             }
+            Tool::Wall(kind) => self.wall_options(ui, t, kind, cx, out),
+            Tool::Light => self.light_options(ui, t, cx, out),
             _ => {}
         }
         if matches!(self.tool, Tool::Area(_) | Tool::Draw | Tool::Text) {
@@ -358,6 +390,162 @@ impl Board {
             if gm {
                 ui.checkbox(&mut self.paint.secret, "Só eu vejo");
             }
+        }
+    }
+
+    /// Lembra que sem a visão ligada as paredes e luzes não mudam nada.
+    fn vision_hint(&self, ui: &mut Ui, t: &Tokens, cx: &Context, out: &mut Vec<Ask>) {
+        let Some(scene) = self.list.looking.and_then(|id| self.scene_named(id)) else {
+            return;
+        };
+        if scene.vision {
+            return;
+        }
+        ui.add(Label::new("A visão por token está desligada nesta cena.").wrap());
+        let turn = Btn::new(Kind::Secondary, "Ligar a visão");
+        if turn.show(ui, t).clicked() {
+            let mut scene = scene.clone();
+            scene.vision = true;
+            cx.gm(out, |t| t.edit_scene(scene));
+        }
+    }
+
+    fn scene_has_vision(&self) -> bool {
+        let looking = self.list.looking.and_then(|id| self.scene_named(id));
+        looking.is_some_and(|s| s.vision)
+    }
+
+    fn scene_named(&self, id: SceneId) -> Option<&Scene> {
+        self.list.scenes.iter().find(|s| s.id == id)
+    }
+
+    fn wall_options(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        kind: Option<WallKind>,
+        cx: &Context,
+        out: &mut Vec<Ask>,
+    ) {
+        let mut chosen = kind;
+        let kinds = [
+            (Some(WallKind::Wall), "Parede", "Par."),
+            (Some(WallKind::Window), "Janela", "Jan."),
+            (Some(WallKind::Door), "Porta", "Porta"),
+            (None, "Escolher", "Esc."),
+        ];
+        segmented(ui, t, &mut chosen, &kinds);
+        if chosen != kind {
+            self.turn_to(Tool::Wall(chosen));
+        }
+        match chosen {
+            Some(WallKind::Wall) => {
+                let text = "Clique nos cantos e repita o último para terminar. Arraste para uma sala. Alt solta da grade.";
+                ui.add(Label::new(small(text, t)).wrap());
+            }
+            Some(WallKind::Window) => {
+                ui.label(small("Dois cliques: deixa ver, não deixa passar.", t));
+            }
+            Some(WallKind::Door) => {
+                ui.label(small("Dois cliques, um em cada ponta do vão.", t));
+                ui.checkbox(&mut self.paint.secret_door, "Secreta");
+            }
+            None => match self.wall.and_then(|id| self.walls.get(&id)).cloned() {
+                Some(wall) => self.wall_form(ui, t, wall, cx, out),
+                None => {
+                    ui.label(small("Clique em uma parede, janela ou porta.", t));
+                }
+            },
+        }
+        self.vision_hint(ui, t, cx, out);
+    }
+
+    fn wall_form(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        wall: Wall,
+        cx: &Context,
+        out: &mut Vec<Ask>,
+    ) {
+        let mut new = wall.clone();
+        let kinds = [
+            (WallKind::Wall, "Parede", "Par."),
+            (WallKind::Window, "Janela", "Jan."),
+            (WallKind::Door, "Porta", "Porta"),
+        ];
+        ui.separator();
+        segmented(ui, t, &mut new.kind, &kinds);
+        if new.kind == WallKind::Door {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut new.open, "Aberta");
+                ui.checkbox(&mut new.locked, "Trancada");
+                ui.checkbox(&mut new.secret, "Secreta");
+            });
+        }
+        if Btn::new(Kind::Secondary, "Apagar")
+            .icon(Icon::Trash)
+            .show(ui, t)
+            .clicked()
+        {
+            cx.gm(out, |t| t.delete_walls(&[wall.id]));
+        } else if new != wall {
+            cx.gm(out, |t| t.edit_walls(vec![new]));
+        }
+    }
+
+    fn light_options(&mut self, ui: &mut Ui, t: &Tokens, cx: &Context, out: &mut Vec<Ask>) {
+        let chosen = self.light_chosen.and_then(|id| self.lights.get(&id));
+        let Some(now) = chosen.cloned() else {
+            self.forms.light = None;
+            let text = "Clique para pôr uma luz. Clique em uma luz para mudar, arraste para mover.";
+            ui.add(Label::new(small(text, t)).wrap());
+            self.glow_form(ui, t, None);
+            self.vision_hint(ui, t, cx, out);
+            return;
+        };
+        let stale = self
+            .forms
+            .light
+            .as_ref()
+            .is_none_or(|(saved, draft)| saved.id != now.id || (saved != &now && saved == draft));
+        if stale {
+            self.forms.light = Some((now.clone(), now.clone()));
+        }
+        let Some((_, mut draft)) = self.forms.light.clone() else {
+            return;
+        };
+        ui.checkbox(&mut draft.on, "Acesa");
+        self.glow_form(ui, t, Some(&mut draft.glow));
+        let remove = Btn::new(Kind::Secondary, "Apagar luz").icon(Icon::Trash);
+        if remove.show(ui, t).clicked() {
+            cx.gm(out, |t| t.delete_light(now.id));
+            self.forms.light = None;
+            return;
+        }
+        if let Some((_, saved)) = &mut self.forms.light {
+            *saved = draft.clone();
+        }
+        let busy = ui.ctx().text_edit_focused() || ui.input(|i| i.pointer.any_down());
+        if draft != now && !busy {
+            self.paint.glow = draft.glow;
+            cx.gm(out, |t| t.put_light(draft));
+            self.forms.light = None;
+        }
+        self.vision_hint(ui, t, cx, out);
+    }
+
+    /// Alcance de uma luz, ou o da próxima a ser posta.
+    fn glow_form(&mut self, ui: &mut Ui, t: &Tokens, glow: Option<&mut Glow>) {
+        let scale = self.scene.as_ref().map(|s| s.scale);
+        glow_fields(ui, t, scale, glow.unwrap_or(&mut self.paint.glow));
+    }
+
+    /// Mostra ao mestre só o que um token vê.
+    pub fn peek(&mut self, id: Option<TokenId>, cx: &Context) {
+        self.peeking = id;
+        if let Some(host) = cx.host {
+            host.table(|t| t.peek(id));
         }
     }
 
@@ -406,7 +594,8 @@ impl Board {
                     cx.gm(out, |t| t.next_turn());
                 }
             } else if let Some(fighter) = waiting {
-                let roll = Btn::new(Kind::Primary, "Rolar iniciativa").icon(Icon::Die);
+                let label = roll_label(&combat.label);
+                let roll = Btn::new(Kind::Primary, &label).icon(Icon::Die);
                 if roll.enabled(cx.connected).show(ui, t).clicked() {
                     out.push(Ask::Act(Action::RollInitiative(fighter.token)));
                 }
@@ -484,7 +673,8 @@ impl Board {
         for fighter in combat.fighters.iter().filter(waiting) {
             let name = fighter.name.as_deref().unwrap_or("seu token");
             ui.add(Label::new(name).truncate());
-            let roll = Btn::new(Kind::Primary, "Rolar iniciativa").icon(Icon::Die);
+            let label = roll_label(&combat.label);
+            let roll = Btn::new(Kind::Primary, &label).icon(Icon::Die);
             if roll.enabled(cx.connected).show(ui, t).clicked() {
                 out.push(Ask::Act(Action::RollInitiative(fighter.token)));
             }
@@ -615,6 +805,13 @@ impl Board {
                 {
                     out.push(Ask::Open(tab));
                 }
+                if self.scene.is_some() && self.scene_has_vision() {
+                    let on = self.peeking == Some(ids[0]);
+                    let eyes = Btn::new(Kind::Secondary, "Ver como ele").icon(Icon::Eye);
+                    if eyes.selected(on).show(ui, t).clicked() {
+                        self.peek((!on).then_some(ids[0]), cx);
+                    }
+                }
                 let editing = self.forms.editing == Some(ids[0]);
                 let edit = Btn::new(Kind::Secondary, "Editar").icon(Icon::Pencil);
                 if edit.selected(editing).show(ui, t).clicked() {
@@ -671,9 +868,9 @@ impl Board {
                 }
                 ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for name in CONDITIONS {
+                    for name in &self.list.rules.conditions {
                         if Btn::new(Kind::Ghost, name).show(ui, t).clicked() {
-                            chosen = Some(name.to_owned());
+                            chosen = Some(name.clone());
                         }
                     }
                 });
@@ -752,6 +949,8 @@ impl Board {
             });
             numbers_form(ui, &mut draft.life, &mut draft.armor, &mut draft.initiative);
         }
+        let scale = self.scene.as_ref().map(|s| s.scale);
+        sight_form(ui, t, scale, &mut draft.sight, &mut draft.glow);
         if pick {
             self.pick(ui, Pick::Portrait(id));
         }
@@ -891,6 +1090,29 @@ impl Board {
             };
         }
         ui.checkbox(&mut draft.fogged, "Névoa de guerra");
+        ui.separator();
+        ui.label(bold("Luz e visão"));
+        ui.checkbox(&mut draft.vision, "Cada um vê só o que o token dele vê");
+        let mut forget = false;
+        if draft.vision {
+            ui.checkbox(&mut draft.shared, "O grupo divide o que vê");
+            let lights = [
+                (Ambient::Bright, "Claro", "Claro"),
+                (Ambient::Dim, "Penumbra", "Penum."),
+                (Ambient::Dark, "Escuro", "Escuro"),
+            ];
+            segmented(ui, t, &mut draft.ambient, &lights);
+            let text = "Quem não tem token à vista vê só o que já explorou.";
+            ui.add(Label::new(small(text, t)).wrap());
+            let again = Btn::new(Kind::Ghost, "Esquecer o que foi explorado");
+            forget = again.show(ui, t).clicked();
+        }
+        if !self.walls.is_empty() {
+            let clear = Btn::new(Kind::Ghost, "Apagar todas as paredes");
+            if clear.show(ui, t).clicked() {
+                self.forms.unwalling = Some(now.clone());
+            }
+        }
         let busy = ui.ctx().text_edit_focused() || ui.input(|i| i.pointer.any_down());
         if let Some((saved, draft)) = &mut self.forms.scene
             && saved != draft
@@ -920,7 +1142,11 @@ impl Board {
             self.pick(ui, Pick::Map(now.id));
         }
         if clear {
-            cx.gm(out, |t| t.set_map(now.id, None));
+            self.forms.unmapping = Some(now.clone());
+        }
+        if forget && cx.gm(out, |t| t.forget_explored(now.id)).is_some() {
+            let text = "Os jogadores esqueceram o que exploraram nesta cena.";
+            out.push(Ask::Good(text.into()));
         }
     }
 
@@ -1256,6 +1482,12 @@ impl Board {
             }
             ui.separator();
         }
+        if let Some(wall) = spot.wall.and_then(|w| self.walls.get(&w)).cloned()
+            && (wall.kind == WallKind::Door || (gm && matches!(self.tool, Tool::Wall(_))))
+        {
+            self.wall_menu(wall, gm, item, ui, cx, out);
+            ui.separator();
+        }
         if item(ui, "Sinalizar aqui") {
             out.push(Ask::Act(Action::Ping(spot.at)));
         }
@@ -1271,6 +1503,49 @@ impl Board {
             if item(ui, name) {
                 self.zoom(factor);
             }
+        }
+    }
+
+    fn wall_menu(
+        &mut self,
+        wall: Wall,
+        gm: bool,
+        item: impl Fn(&mut Ui, &str) -> bool,
+        ui: &mut Ui,
+        cx: &Context,
+        out: &mut Vec<Ask>,
+    ) {
+        let id: WallId = wall.id;
+        let mut new = wall.clone();
+        if wall.kind == WallKind::Door {
+            let name = if wall.open {
+                "Fechar a porta"
+            } else {
+                "Abrir a porta"
+            };
+            if item(ui, name) {
+                out.push(Ask::Act(Action::UseDoor(id)));
+            }
+            if !gm {
+                return;
+            }
+            let lock = if wall.locked { "Destrancar" } else { "Trancar" };
+            if item(ui, lock) {
+                new.locked = !wall.locked;
+            }
+            let secret = if wall.secret {
+                "Deixar de ser secreta"
+            } else {
+                "Tornar secreta"
+            };
+            if item(ui, secret) {
+                new.secret = !wall.secret;
+            }
+        }
+        if item(ui, "Apagar esta parede") {
+            cx.gm(out, |t| t.delete_walls(&[id]));
+        } else if new != wall {
+            cx.gm(out, |t| t.edit_walls(vec![new]));
         }
     }
 
@@ -1308,7 +1583,7 @@ impl Board {
         }
         if let Some(scene) = &self.forms.deleting {
             let heading = format!("Apagar “{}”?", scene.name);
-            let detail = "O mapa, a névoa, os tokens e os desenhos dela somem de vez. As fichas continuam na sala.";
+            let detail = "O mapa, a névoa, as paredes, os tokens e os desenhos vão junto. As fichas continuam na sala. Dá para desfazer com Ctrl+Z até fechar a sala.";
             match confirm(ctx, t, &heading, detail, "Apagar cena") {
                 Some(true) => {
                     let id = scene.id;
@@ -1317,6 +1592,28 @@ impl Board {
                 }
                 Some(false) => self.forms.deleting = None,
                 None => {}
+            }
+        }
+        if let Some(scene) = &self.forms.unmapping {
+            let heading = format!("Tirar o mapa de “{}”?", scene.name);
+            let detail = "Os tokens, as paredes e os desenhos ficam. Dá para desfazer com Ctrl+Z até fechar a sala.";
+            if let Some(yes) = confirm(ctx, t, &heading, detail, "Tirar mapa") {
+                let id = scene.id;
+                if yes && cx.gm(out, |t| t.set_map(id, None)).is_some() {
+                    out.push(Ask::Good("O mapa saiu da cena. Ctrl+Z traz de volta.".into()));
+                }
+                self.forms.unmapping = None;
+            }
+        }
+        if let Some(scene) = &self.forms.unwalling {
+            let heading = format!("Apagar as paredes de “{}”?", scene.name);
+            let detail = "Portas e janelas vão junto. Dá para desfazer com Ctrl+Z.";
+            if let Some(yes) = confirm(ctx, t, &heading, detail, "Apagar paredes") {
+                let id = scene.id;
+                if yes {
+                    cx.gm(out, |t| t.clear_walls(id));
+                }
+                self.forms.unwalling = None;
             }
         }
     }
@@ -1388,6 +1685,79 @@ pub fn numbers_form(
         let drag = DragValue::new(initiative).range(-99..=99);
         ui.add(drag.custom_formatter(|n, _| format!("{n:+}")));
     });
+}
+
+/// Alcance em casas, com a medida da cena ao lado.
+fn reach(ui: &mut Ui, t: &Tokens, name: &str, scale: Option<Scale>, tenths: &mut u16) -> bool {
+    ui.horizontal(|ui| {
+        let label = ui.label(name).id;
+        let mut cells = f64::from(*tenths) / 10.0;
+        let max = f64::from(MAX_REACH) / 10.0;
+        let drag = DragValue::new(&mut cells).range(0.0..=max).speed(0.1);
+        let drag = drag.max_decimals(1).suffix(" casas");
+        let changed = ui.add(drag).labelled_by(label).changed();
+        if changed {
+            *tenths = (cells * 10.0).round() as u16;
+        }
+        if let Some(scale) = scale.filter(|_| *tenths > 0) {
+            ui.label(small(scale.show(cells), t));
+        }
+        changed
+    })
+    .inner
+}
+
+fn glow_fields(ui: &mut Ui, t: &Tokens, scale: Option<Scale>, glow: &mut Glow) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (name, bright, dim) in GLOWS {
+            let on = (glow.bright, glow.dim) == (bright, dim);
+            let preset = Btn::new(Kind::Ghost, name).selected(on);
+            if preset.show(ui, t).clicked() {
+                *glow = Glow { bright, dim };
+            }
+        }
+    });
+    if reach(ui, t, "Clara até", scale, &mut glow.bright) {
+        glow.dim = glow.dim.max(glow.bright).max(1);
+    }
+    if reach(ui, t, "Fraca até", scale, &mut glow.dim) {
+        glow.dim = glow.dim.max(1);
+        glow.bright = glow.bright.min(glow.dim);
+    }
+}
+
+fn sight_form(
+    ui: &mut Ui,
+    t: &Tokens,
+    scale: Option<Scale>,
+    sight: &mut Sight,
+    glow: &mut Option<Glow>,
+) {
+    ui.separator();
+    ui.label(bold("Luz e visão"));
+    ui.checkbox(&mut sight.blind, "Não enxerga");
+    if !sight.blind {
+        reach(ui, t, "Vê no escuro até", scale, &mut sight.dark);
+        reach(ui, t, "Vê no máximo até", scale, &mut sight.range);
+        if sight.range == 0 {
+            ui.label(small("Zero: até onde houver luz.", t));
+        }
+    }
+    let mut has = glow.is_some();
+    if ui.checkbox(&mut has, "Leva uma luz").changed() {
+        *glow = has.then_some(Glow {
+            bright: GLOWS[1].1,
+            dim: GLOWS[1].2,
+        });
+    }
+    if let Some(glow) = glow {
+        glow_fields(ui, t, scale, glow);
+    }
+}
+
+pub fn roll_label(initiative: &str) -> String {
+    format!("Rolar {}", initiative.to_lowercase())
 }
 
 fn owner_box(ui: &mut Ui, cx: &Context, owner: &mut Option<PlayerId>) {

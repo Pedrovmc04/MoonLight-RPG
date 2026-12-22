@@ -1,7 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use iroh::{
@@ -12,7 +12,7 @@ use tokio::{
     runtime::Handle,
     sync::mpsc as channel,
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{interval, sleep, timeout},
 };
 
 use super::{HANDSHAKE_TIMEOUT, NetMode, Streams, bind, finish};
@@ -25,16 +25,20 @@ use crate::{
         read_greeting, read_msg, write_greeting, write_msg,
     },
     sheet::{Sheet, template::Template},
-    store::RoomSheet,
+    sound::{MAX_SOUND_BYTES, SoundId},
+    store::{RoomSheet, now_ms},
     table::{Event, Events, HISTORY, Status},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// De quanto em quanto tempo acerta o relógio.
+const CLOCK_EVERY: Duration = Duration::from_secs(10);
 const BACKOFF_SECONDS: [u64; 5] = [1, 2, 4, 8, 15];
 
 enum Request {
     Act(Action),
     Image(ImageId),
+    Sound(SoundId),
 }
 
 /// Conexão do jogador com a sala. Reconecta sozinha até ser descartada.
@@ -93,6 +97,13 @@ impl PlayerSession {
     pub fn want_image(&self, id: ImageId) {
         if let Some(actions) = &self.actions {
             let _ = actions.send(Request::Image(id));
+        }
+    }
+
+    /// Pede um som. A resposta é sempre um [`Event::Sound`].
+    pub fn want_sound(&self, id: SoundId) {
+        if let Some(actions) = &self.actions {
+            let _ = actions.send(Request::Sound(id));
         }
     }
 
@@ -253,8 +264,17 @@ impl Link {
         let mut waiting = BTreeMap::new();
         let mut next_id = 0u32;
         let mut images: HashMap<ImageId, Vec<u8>> = HashMap::new();
+        let mut sounds: HashMap<SoundId, Vec<u8>> = HashMap::new();
+        let mut clock = Clock::default();
+        let mut beat = interval(CLOCK_EVERY);
         let exit = loop {
             tokio::select! {
+                _ = beat.tick() => {
+                    let ask = PlayerMsg::Clock(clock.ask());
+                    if write_msg(&mut send, &ask, MAX_FROM_PLAYER).await.is_err() {
+                        break Exit::Lost { was_connected: true };
+                    }
+                }
                 msg = inbox.recv() => match msg {
                     Some(HostMsg::Entry(entry)) => {
                         self.have += 1;
@@ -285,6 +305,31 @@ impl Link {
                             self.events.send(Event::Image { id, bytes: None });
                         }
                     }
+                    Some(HostMsg::SoundPart { id, total, bytes }) => {
+                        let Some(have) = sounds.get_mut(&id) else { continue };
+                        have.extend(bytes);
+                        let total = total as usize;
+                        let done = have.len() == total;
+                        if done || have.len() > total || total > MAX_SOUND_BYTES {
+                            let bytes = sounds.remove(&id).filter(|_| done);
+                            let bytes = bytes.map(Into::into);
+                            self.events.send(Event::Sound { id, bytes });
+                        }
+                    }
+                    Some(HostMsg::SoundMissing(id)) => {
+                        if sounds.remove(&id).is_some() {
+                            self.events.send(Event::Sound { id, bytes: None });
+                        }
+                    }
+                    Some(HostMsg::Clock { echo, now }) => {
+                        if let Some(offset) = clock.answer(echo, now) {
+                            self.events.send(Event::Clock(offset));
+                        }
+                    }
+                    Some(HostMsg::Desk(desk)) => self.events.send(Event::Desk(desk)),
+                    Some(HostMsg::Deck(view)) => self.events.send(Event::Deck(view)),
+                    Some(HostMsg::Music(music)) => self.events.send(Event::Music(music)),
+                    Some(HostMsg::Effect { id, at }) => self.events.send(Event::Effect { id, at }),
                     Some(HostMsg::Board(update)) => self.events.send(Event::Board(update)),
                     Some(HostMsg::Tile { map, index, bytes }) => {
                         self.events.send(Event::Tile {
@@ -332,6 +377,14 @@ impl Link {
                             }
                             continue;
                         }
+                        Some(Request::Sound(id)) => {
+                            sounds.insert(id, Vec::new());
+                            let ask = PlayerMsg::GetSound(id);
+                            if write_msg(&mut send, &ask, MAX_FROM_PLAYER).await.is_err() {
+                                break Exit::Lost { was_connected: true };
+                            }
+                            continue;
+                        }
                     };
                     next_id = next_id.wrapping_add(1);
                     let label = describe(&action);
@@ -360,8 +413,38 @@ impl Link {
         for id in images.into_keys() {
             self.events.send(Event::Image { id, bytes: None });
         }
+        for id in sounds.into_keys() {
+            self.events.send(Event::Sound { id, bytes: None });
+        }
         reader.abort();
         exit
+    }
+}
+
+/// Diferença para o relógio do mestre. Vale a resposta mais rápida das últimas.
+#[derive(Default)]
+struct Clock {
+    count: u32,
+    asked: Option<(u32, Instant)>,
+    /// Ida e volta e diferença, em milissegundos.
+    samples: VecDeque<(i64, i64)>,
+}
+
+impl Clock {
+    fn ask(&mut self) -> u32 {
+        self.count = self.count.wrapping_add(1);
+        self.asked = Some((self.count, Instant::now()));
+        self.count
+    }
+
+    fn answer(&mut self, echo: u32, theirs: i64) -> Option<i64> {
+        let (_, at) = self.asked.take_if(|(n, _)| *n == echo)?;
+        let trip = at.elapsed().as_millis() as i64;
+        self.samples.push_back((trip, theirs + trip / 2 - now_ms()));
+        if self.samples.len() > 6 {
+            self.samples.pop_front();
+        }
+        self.samples.iter().min().map(|(_, offset)| *offset)
     }
 }
 
@@ -403,6 +486,10 @@ async fn while_offline<T>(
                         events.send(Event::Image { id, bytes: None });
                         continue;
                     }
+                    Request::Sound(id) => {
+                        events.send(Event::Sound { id, bytes: None });
+                        continue;
+                    }
                 };
                 events.send(Event::Notice(format!("Sem conexão. Não foi enviado: {}", describe(&action))));
             }
@@ -422,6 +509,12 @@ fn describe(action: &Action) -> String {
         Action::AddMark { .. } => return "desenho no mapa".into(),
         Action::RollInitiative(_) => return "iniciativa".into(),
         Action::EndTurn => return "fim do turno".into(),
+        Action::UseDoor(_) => return "porta".into(),
+        Action::RollTable { .. } => return "sorteio da tabela".into(),
+        Action::SaveMacro(_) | Action::DeleteMacro(_) | Action::RunMacro(_) => {
+            return "macro".into();
+        }
+        Action::DrawCards { .. } | Action::PlayCard { .. } => return "cartas".into(),
         _ => return "ação".into(),
     };
     let mut short: String = text.chars().take(80).collect();

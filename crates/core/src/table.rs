@@ -22,18 +22,28 @@ use crate::{
         Action, Audience, Body, ChatEntry, GM_NAME, MAX_NAME_CHARS, Person, PersonId, PlayerId,
         Reject, authorize, clean_name, clean_text,
     },
+    pieces::{DeckView, Desk, PieceError},
     protocol::{HostMsg, Refusal, Shelf, TemplateInfo},
     scene::{BoardUpdate, Pt, SceneError},
     sheet::{
-        Change, RollRef, Sheet, SheetError, SheetId, TemplateRef, catalog::Catalog,
+        Change, RollRef, Sheet, SheetError, SheetId, TemplateRef,
+        catalog::{Catalog, FIRST_SYSTEM},
         template::Template,
     },
+    sound::{Music, SoundError, SoundId},
     store::{Decision, Proposal, RoomSheet, Store, StoreError, now_ms},
 };
 
 mod board;
+mod desk;
+mod music;
 use board::{Boards, Shown};
 pub use board::{SceneList, TileJob};
+pub(crate) use desk::copy_pieces;
+use desk::{Drawer, Given};
+use music::Jukebox;
+pub use music::Records;
+pub(crate) use music::copy_sounds;
 
 pub const MAX_PLAYERS: usize = 32;
 /// Mensagens antigas enviadas de uma vez a quem entra.
@@ -93,6 +103,23 @@ pub enum Event {
         at: Pt,
         name: String,
     },
+    /// Tabelas, macros e baralhos que esta pessoa pode usar.
+    Desk(Desk),
+    Deck(DeckView),
+    /// Para o mestre: os sons e as listas da sala.
+    Records(Records),
+    Music(Option<Music>),
+    Effect {
+        id: SoundId,
+        at: i64,
+    },
+    /// `None` quando o som não pôde ser trazido.
+    Sound {
+        id: SoundId,
+        bytes: Option<Arc<[u8]>>,
+    },
+    /// Quanto somar ao relógio daqui para ter o do mestre, em milissegundos.
+    Clock(i64),
 }
 
 /// Erro em uma ação que só o mestre faz.
@@ -106,6 +133,16 @@ pub enum GmError {
     Store(#[from] StoreError),
     #[error("Esta ficha não existe mais.")]
     UnknownSheet,
+    #[error("Este modelo de ficha não está mais aqui, ou a sala já tem modelos demais.")]
+    UnknownTemplate,
+    #[error(transparent)]
+    Sheet(#[from] SheetError),
+    #[error(transparent)]
+    Piece(#[from] PieceError),
+    #[error(transparent)]
+    Sound(#[from] SoundError),
+    #[error("Não foi possível gravar a conversa.")]
+    Busy,
     #[error("Esta proposta mudou enquanto você olhava. Confira de novo.")]
     StaleProposal,
 }
@@ -156,6 +193,7 @@ struct Seat {
     docs: HashMap<DocId, u64>,
     templates: HashSet<TemplateRef>,
     board: Shown,
+    given: Given,
     /// Acorda o envio do mapa quando a cena ou a névoa muda.
     tiles: Arc<Notify>,
 }
@@ -183,6 +221,10 @@ pub struct Table {
     sheets: BTreeMap<SheetId, RoomSheet>,
     proposals: Vec<Proposal>,
     boards: Boards,
+    drawer: Drawer,
+    jukebox: Jukebox,
+    /// Modelo que dita as regras de combate.
+    system: String,
 }
 
 fn mark(view: &DocView) -> u64 {
@@ -208,11 +250,14 @@ impl Table {
             .partition(|s| templates.contains_key(&s.sheet.template));
         let mut table = Self {
             boards,
+            drawer: Drawer::load(&store)?,
+            jukebox: Jukebox::load(&store)?,
             docs: docs.into_iter().map(|d| (d.id, d)).collect(),
             sheets: sheets.into_iter().map(|s| (s.sheet.id, s)).collect(),
             proposals: store.proposals()?,
             templates,
             catalog,
+            system: store.system()?.unwrap_or_else(|| FIRST_SYSTEM.into()),
             name: store.name()?,
             token: store.token()?,
             store,
@@ -237,6 +282,8 @@ impl Table {
         table.announce_shelf();
         table.announce_scenes();
         table.sync_boards();
+        table.announce_desk();
+        table.announce_records();
         for sheet in lost {
             table.events.send(Event::Notice(format!(
                 "A ficha “{}” usa um modelo que não pôde ser lido. Ela continua guardada.",
@@ -340,8 +387,14 @@ impl Table {
         let conn = self.next_conn;
         let (out, outbox) = channel::channel(OUTBOX);
         let (mut shelf, docs, templates) = self.shelf_for(id);
+        self.explore(id);
         let (board, messages) = self.first_board(id);
         shelf.extend(messages);
+        // Sempre vai a lista, para quem volta esquecer a que tinha.
+        shelf.push(HostMsg::Desk(Desk::default()));
+        let mut given = Given::default();
+        shelf.extend(self.desk_news(id, &mut given));
+        shelf.push(HostMsg::Music(self.jukebox.music()));
         let tiles = Arc::new(Notify::new());
         tiles.notify_one();
         let seat = Seat {
@@ -351,6 +404,7 @@ impl Table {
             docs,
             templates,
             board,
+            given,
             tiles: tiles.clone(),
         };
         if let Some(old) = self.seats.insert(id, seat) {
@@ -577,6 +631,13 @@ impl Table {
             Action::Ping(at) => self.ping(who, at),
             Action::RollInitiative(token) => self.own_initiative(who, token),
             Action::EndTurn => self.end_turn(who),
+            Action::UseDoor(id) => self.use_door(who, id),
+            Action::RollTable { table, secret } => self.roll_table(who, table, secret),
+            Action::SaveMacro(item) => self.save_macro(who, item),
+            Action::DeleteMacro(id) => self.delete_macro(who, id),
+            Action::RunMacro(id) => self.run_macro(who, id),
+            Action::DrawCards { deck, count } => self.draw_cards(who, deck, count),
+            Action::PlayCard { deck, card, show } => self.spend_card(who, deck, card, show),
         }
     }
 
@@ -609,22 +670,69 @@ impl Table {
                 return Err(Reject::TooManySheets);
             }
         }
-        let reference = template.reference();
-        if !self.templates.contains_key(&reference) {
-            if self.templates.len() >= MAX_TEMPLATES {
-                return Err(Reject::UnknownTemplate);
-            }
-            self.store
-                .put_template(&template)
-                .map_err(|_| Reject::Storage)?;
-            self.templates.insert(reference, template.clone());
-            self.events.send(Event::Template(template));
-        }
+        self.keep_template(&template)?;
         self.save_sheet(RoomSheet {
             sheet,
             owner,
             decided: None,
         })
+    }
+
+    /// Guarda o modelo na sala, para ela continuar inteira em outro computador.
+    fn keep_template(&mut self, template: &Arc<Template>) -> Result<(), Reject> {
+        let reference = template.reference();
+        if self.templates.contains_key(&reference) {
+            return Ok(());
+        }
+        if self.templates.len() >= MAX_TEMPLATES {
+            return Err(Reject::UnknownTemplate);
+        }
+        self.store
+            .put_template(template)
+            .map_err(|_| Reject::Storage)?;
+        self.templates.insert(reference, template.clone());
+        self.events.send(Event::Template(template.clone()));
+        Ok(())
+    }
+
+    /// Troca os modelos oferecidos, depois que a pasta mudou. As fichas que já existem
+    /// continuam na versão em que foram feitas.
+    pub fn set_catalog(&mut self, catalog: Arc<Catalog>) {
+        self.catalog = catalog;
+        let offered = self.offered();
+        self.events.send(Event::Templates(offered.clone()));
+        let seats = self.seats.keys();
+        let seats = seats.map(|p| (*p, HostMsg::Templates(offered.clone())));
+        let seats = seats.collect();
+        self.deliver(seats);
+        self.announce_scenes();
+    }
+
+    /// Versão mais nova do modelo de uma ficha, se houver, e o que se perderia na troca.
+    pub fn newer_template(&self, id: SheetId) -> Option<(u32, Vec<String>)> {
+        let (template, _, lost) = self.renewed(id)?;
+        Some((template.version, lost))
+    }
+
+    fn renewed(&self, id: SheetId) -> Option<(Arc<Template>, Sheet, Vec<String>)> {
+        let sheet = &self.sheets.get(&id)?.sheet;
+        let newest = self.catalog.latest(&sheet.template.id)?;
+        if newest.version <= sheet.template.version {
+            return None;
+        }
+        let old = &self.templates[&sheet.template];
+        let (next, lost) = sheet.converted(old, newest).ok()?;
+        Some((newest.clone(), next, lost))
+    }
+
+    /// Passa a ficha para a versão mais nova do modelo dela.
+    pub fn renew_sheet(&mut self, id: SheetId) -> Result<(), GmError> {
+        let (template, sheet, _) = self.renewed(id).ok_or(GmError::UnknownTemplate)?;
+        self.keep_template(&template)
+            .map_err(|_| GmError::UnknownTemplate)?;
+        let mut room = self.sheets[&id].clone();
+        room.sheet = sheet;
+        self.save_sheet(room).map_err(|_| GmError::UnknownSheet)
     }
 
     /// Grava primeiro, depois avisa o mestre e o dono.
@@ -696,6 +804,11 @@ impl Table {
         {
             return Ok(());
         }
+        // O modelo pode ter mudado enquanto ele estava fora: o campo que saiu não conta.
+        changes.retain(|p| match &p.change {
+            Change::Field { field, .. } => template.field(field).is_some(),
+            _ => true,
+        });
         // Valor inválido recusa tudo; linha que o mestre apagou fica para ele decidir.
         let mut trial = room.sheet.clone();
         for proposed in &changes {
@@ -1242,7 +1355,7 @@ mod tests {
 
     fn new_sheet(t: &mut Table, who: PersonId, owner: Option<PlayerId>) -> SheetId {
         let known: Vec<_> = t.sheets.keys().copied().collect();
-        let template = t.catalog.newest()[0].reference();
+        let template = t.catalog.latest(FIRST_SYSTEM).unwrap().reference();
         let name = "Lia".into();
         t.act(
             who,
@@ -1422,8 +1535,11 @@ mod tests {
         };
         assert!(t.act(a, bring("{}")).is_err());
         assert!(
-            t.act(a, bring(&t.catalog.newest()[0].source.clone()))
-                .is_err()
+            t.act(
+                a,
+                bring(&t.catalog.latest(FIRST_SYSTEM).unwrap().source.clone())
+            )
+            .is_err()
         );
         t.act(a, bring(source)).unwrap();
         let room = t.sheets.values().next().unwrap();

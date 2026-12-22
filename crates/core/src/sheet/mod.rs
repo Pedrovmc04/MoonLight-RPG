@@ -370,6 +370,37 @@ impl Sheet {
         Ok(clean)
     }
 
+    /// A mesma ficha em outro modelo, em geral uma versão mais nova do seu, e o nome do
+    /// que ela perde. Nada muda até alguém guardar o resultado.
+    pub fn converted(&self, old: &Template, new: &Template) -> Result<(Self, Vec<String>)> {
+        let next = self.clone().sanitized(new)?;
+        let mut lost = Vec::new();
+        for field in old.fields() {
+            if let Some(value) = self.values.get(&field.id)
+                && Some(value) != default_value(&field.kind).as_ref()
+                && next.values.get(&field.id) != Some(value)
+            {
+                lost.push(field.name.clone());
+            }
+        }
+        for list in old.lists() {
+            let (rows, kept) = (self.rows(&list.id), next.rows(&list.id));
+            for column in &list.columns {
+                let gone = |row: &Row| {
+                    let value = row.cells.get(&column.id);
+                    let now = kept.iter().find(|r| r.id == row.id);
+                    value.is_some()
+                        && value != default_value(&column.kind).as_ref()
+                        && now.and_then(|r| r.cells.get(&column.id)) != value
+                };
+                if rows.iter().any(gone) {
+                    lost.push(format!("{} de cada {}", column.name, list.item));
+                }
+            }
+        }
+        Ok((next, lost))
+    }
+
     /// O que a mudança troca: o valor atual daquele lugar.
     pub fn current(&self, template: &Template, change: &Change) -> Option<Value> {
         match change {
@@ -639,12 +670,10 @@ pub fn show_value(field: Option<&Field>, value: &Value) -> String {
             .iter()
             .find(|o| o.value == *n)
             .map_or_else(|| n.to_string(), |o| o.name.clone()),
-        (Some(Kind::Test { levels, .. }), Value::Number(n)) => match (n, levels) {
-            (0, _) => "sem proficiência".into(),
-            (1, _) => "com proficiência".into(),
-            (2, 2) => "com especialização".into(),
-            _ => format!("nível {n}"),
-        },
+        (Some(Kind::Test { names, .. }), Value::Number(n)) => usize::try_from(*n)
+            .ok()
+            .and_then(|n| names.get(n).cloned())
+            .unwrap_or_else(|| format!("nível {n}")),
         (_, Value::Number(n)) => n.to_string(),
     }
 }
@@ -657,7 +686,10 @@ mod tests {
     use catalog::Catalog;
 
     fn fifth() -> Arc<Template> {
-        Catalog::built_in().newest()[0].clone()
+        Catalog::built_in()
+            .latest(crate::sheet::catalog::FIRST_SYSTEM)
+            .unwrap()
+            .clone()
     }
 
     fn minimal() -> Template {
@@ -918,7 +950,7 @@ mod tests {
         std::fs::write(dir.path().join("a.json"), &t.source).unwrap();
         std::fs::write(dir.path().join("b.json"), "{}").unwrap();
         let catalog = Catalog::load(dir.path());
-        assert_eq!(catalog.newest().len(), 2);
+        assert_eq!(catalog.newest().len(), 3);
         assert_eq!(catalog.problems.len(), 1);
         std::fs::write(
             dir.path().join("c.json"),
@@ -927,7 +959,7 @@ mod tests {
         .unwrap();
         let catalog = Catalog::load(dir.path());
         let versions: Vec<_> = catalog.newest().iter().map(|t| t.version).collect();
-        assert_eq!(versions, [2, 1]);
+        assert_eq!(versions, [2, 1, 2]);
         assert!(
             catalog.get(&t.reference()).is_some(),
             "a versão antiga continua servindo"

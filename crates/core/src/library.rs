@@ -439,7 +439,10 @@ mod tests {
     const HOST: [u8; 32] = [7; 32];
 
     fn template() -> Arc<Template> {
-        Catalog::built_in().newest()[0].clone()
+        Catalog::built_in()
+            .latest(crate::sheet::catalog::FIRST_SYSTEM)
+            .unwrap()
+            .clone()
     }
 
     fn number(field: &str, n: i64) -> Change {

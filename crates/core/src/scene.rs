@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::{
     docs::ImageId,
+    light::{Ambient, Glow, Light, LightId, Sight, Wall, WallId},
     model::{PersonId, PlayerId, clean_name},
     sheet::SheetId,
 };
@@ -40,7 +41,10 @@ const FOG_SIDE: u32 = 512;
 
 macro_rules! ids {
     ($($name:ident),*) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+            serde::Serialize, serde::Deserialize,
+        )]
         pub struct $name(pub u64);
 
         impl $name {
@@ -50,10 +54,19 @@ macro_rules! ids {
         }
     )*};
 }
+pub(crate) use ids;
 ids!(SceneId, TokenId, MarkId, EncounterId);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum SceneError {
+    #[error("Há uma parede no caminho. Contorne em trechos menores.")]
+    Blocked,
+    #[error("A porta está trancada.")]
+    Locked,
+    #[error("Chegue mais perto da porta.")]
+    TooFar,
+    #[error("Esta parede ou luz não existe mais.")]
+    UnknownWall,
     #[error("Escolha um nome de 1 a {MAX_NAME} caracteres.")]
     BadName,
     #[error("Esta cena não existe mais.")]
@@ -343,6 +356,14 @@ pub struct Scene {
     pub grid: Grid,
     pub scale: Scale,
     pub fogged: bool,
+    /// Cada jogador só vê o que os tokens dele alcançam.
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub ambient: Ambient,
+    /// Os jogadores veem o que qualquer token de jogador vê.
+    #[serde(default)]
+    pub shared: bool,
 }
 
 impl Scene {
@@ -357,6 +378,9 @@ impl Scene {
             grid: Grid::default(),
             scale: Scale::default(),
             fogged: false,
+            vision: false,
+            ambient: Ambient::default(),
+            shared: false,
         })
     }
 
@@ -432,26 +456,6 @@ pub struct Condition {
     pub turns: Option<u32>,
 }
 
-/// Condições das regras de 2024, para escolher rápido. Outras podem ser escritas.
-pub const CONDITIONS: [&str; 16] = [
-    "Agarrado",
-    "Amedrontado",
-    "Atordoado",
-    "Caído",
-    "Cego",
-    "Concentrado",
-    "Contido",
-    "Enfeitiçado",
-    "Envenenado",
-    "Exausto",
-    "Incapacitado",
-    "Inconsciente",
-    "Invisível",
-    "Paralisado",
-    "Petrificado",
-    "Surdo",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub id: TokenId,
@@ -473,6 +477,11 @@ pub struct Token {
     pub conditions: Vec<Condition>,
     /// Entrada da biblioteca de onde veio. Nunca vai aos jogadores.
     pub monster: Option<String>,
+    #[serde(default)]
+    pub sight: Sight,
+    /// Tocha ou outra luz que ele leva.
+    #[serde(default)]
+    pub glow: Option<Glow>,
 }
 
 impl Token {
@@ -488,6 +497,8 @@ impl Token {
             && self.conditions.len() <= MAX_CONDITIONS
             && self.conditions.iter().all(condition)
             && self.monster.as_ref().is_none_or(|m| m.len() <= 80)
+            && self.sight.fits()
+            && self.glow.is_none_or(|g| g.fits())
     }
 }
 
@@ -522,6 +533,8 @@ impl Seed {
             initiative: self.initiative,
             conditions: Vec::new(),
             monster: self.monster.clone(),
+            sight: Sight::default(),
+            glow: None,
         }
     }
 
@@ -705,6 +718,24 @@ impl Fog {
         cell(at.x, self.width)
             .zip(cell(at.y, self.height))
             .is_some_and(|(x, y)| self.is_open(x, y))
+    }
+
+    /// Continua aberto só o que também está aberto na outra.
+    pub fn keep(&mut self, other: &Self) {
+        for (bits, more) in self.bits.iter_mut().zip(&other.bits) {
+            *bits &= more;
+        }
+    }
+
+    /// Abre onde `open` disser.
+    pub fn reveal(&mut self, open: impl Fn(u32, u32) -> bool) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                if open(x, y) {
+                    self.set(x, y, true);
+                }
+            }
+        }
     }
 
     pub fn fill(&mut self, open: bool) {
@@ -989,8 +1020,11 @@ pub struct SceneView {
     pub height: u32,
     pub grid: Grid,
     pub scale: Scale,
-    /// Ver [`Fog::runs`]; `None` sem névoa.
+    /// Ver [`Fog::runs`]; `None` sem névoa nem visão. Para o jogador, junta a névoa com o
+    /// que ele já explorou.
     pub fog: Option<Vec<u32>>,
+    /// Ver [`crate::light::Sheet::runs`]: o que se vê agora, e com quanta luz.
+    pub light: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1008,6 +1042,10 @@ pub struct CombatView {
     pub fighters: Vec<FighterView>,
     /// Quem está na vez; `None` se for alguém que esta pessoa não vê.
     pub turn: Option<TokenId>,
+    /// Como o sistema chama a iniciativa.
+    pub label: String,
+    /// Rodada nova: falta alguém rolar de novo.
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1024,6 +1062,12 @@ pub struct Combat {
     pub round: u32,
     pub turn: Option<TokenId>,
     pub fighters: Vec<Fighter>,
+    /// O menor age primeiro. Vem do sistema da mesa, assim como a próxima.
+    #[serde(default)]
+    pub low_first: bool,
+    /// Todos rolam de novo a cada rodada.
+    #[serde(default)]
+    pub each_round: bool,
 }
 
 impl Combat {
@@ -1033,13 +1077,23 @@ impl Combat {
             round: 0,
             turn: None,
             fighters: Vec::new(),
+            low_first: false,
+            each_round: false,
         }
     }
 
-    /// Maior primeiro. Quem ainda não rolou fica no fim.
+    /// Quem ainda não rolou fica no fim. No empate, o maior ajuste vem antes.
     pub fn sort(&mut self) {
-        self.fighters
-            .sort_by_key(|f| std::cmp::Reverse((f.initiative, f.modifier)));
+        let low = self.low_first;
+        self.fighters.sort_by_key(|f| {
+            let place = f.initiative.map(|i| if low { i } else { -i });
+            (place.is_none(), place, -f.modifier)
+        });
+    }
+
+    /// Entre rodadas, esperando todos rolarem de novo.
+    pub fn is_waiting(&self) -> bool {
+        self.round > 0 && self.turn.is_none()
     }
 
     fn position(&self) -> Option<usize> {
@@ -1051,6 +1105,13 @@ impl Combat {
     pub fn advance(&mut self) {
         let next = match self.position() {
             Some(i) if i + 1 < self.fighters.len() => i + 1,
+            Some(_) if self.each_round => {
+                self.round += 1;
+                self.turn = None;
+                self.fighters.iter_mut().for_each(|f| f.initiative = None);
+                return;
+            }
+            None if self.is_waiting() => 0,
             _ => {
                 self.round += 1;
                 0
@@ -1060,6 +1121,10 @@ impl Combat {
     }
 
     pub fn go_back(&mut self) {
+        // As rolagens da rodada anterior já se foram: só o desfazer volta.
+        if self.is_waiting() || (self.each_round && self.position() == Some(0)) {
+            return;
+        }
         let last = match self.position() {
             Some(0) if self.round > 1 => {
                 self.round -= 1;
@@ -1092,6 +1157,12 @@ pub struct BoardUpdate {
     pub tokens_gone: Vec<TokenId>,
     pub marks: Vec<MarkView>,
     pub marks_gone: Vec<MarkId>,
+    /// Para os jogadores, só as portas à vista.
+    pub walls: Vec<Wall>,
+    pub walls_gone: Vec<WallId>,
+    /// Só para o mestre.
+    pub lights: Vec<Light>,
+    pub lights_gone: Vec<LightId>,
     pub combat: Option<Option<CombatView>>,
 }
 

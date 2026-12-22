@@ -12,13 +12,13 @@ use moonlight_core::{
 
 use crate::{
     board::{Ask, Board, Context, Dragged},
-    board_ui::numbers_form,
+    board_ui::{numbers_form, roll_label},
     design::{COLUMN, Tokens, space},
     dock::Tab,
     icons::Icon,
     images::Images,
     markdown::Page,
-    widgets::{Btn, Kind, bold, empty_state, field, segmented, title},
+    widgets::{Btn, Kind, bold, empty_state, field, message, segmented, title},
 };
 
 #[derive(Default)]
@@ -78,7 +78,7 @@ impl Extras {
                     Icon::Swords,
                     "Nenhum combate nesta cena",
                     if gm {
-                        "Escolha quem entra e role a iniciativa."
+                        "Escolha quem entra e role a ordem dos turnos."
                     } else {
                         "Quando o mestre abrir um, a ordem aparece aqui."
                     },
@@ -128,6 +128,10 @@ impl Extras {
                 });
                 ui.horizontal_wrapped(|ui| add_buttons(ui, t, board, cx, scene, &mut out));
             }
+            if combat.waiting {
+                let text = format!("Rodada nova: todos rolam {} de novo.", combat.label.to_lowercase());
+                message(ui, Icon::Die, t.accent_text, text);
+            }
             ui.add_space(space::S);
             for fighter in &combat.fighters {
                 let id = fighter.token;
@@ -149,7 +153,8 @@ impl Extras {
                                     cx.gm(&mut out, |t| t.leave_combat(id));
                                 }
                             } else if fighter.mine && fighter.initiative.is_none() {
-                                let roll = Btn::new(Kind::Primary, "Rolar iniciativa");
+                                let label = roll_label(&combat.label);
+                                let roll = Btn::new(Kind::Primary, &label);
                                 if roll.icon(Icon::Die).show(ui, t).clicked() {
                                     out.push(Ask::Act(Action::RollInitiative(id)));
                                 }
@@ -165,7 +170,8 @@ impl Extras {
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 if gm {
-                                    self.initiative_box(ui, id, fighter.initiative, cx, &mut out);
+                                    let now = fighter.initiative;
+                                    self.initiative_box(ui, id, now, &combat.label, cx, &mut out);
                                 } else {
                                     let n = fighter.initiative.map(|n| n.to_string());
                                     ui.add_sized(
@@ -205,6 +211,7 @@ impl Extras {
         ui: &mut Ui,
         id: TokenId,
         now: Option<i32>,
+        name: &str,
         cx: &Context,
         out: &mut Vec<Ask>,
     ) {
@@ -221,7 +228,7 @@ impl Extras {
         let height = ui.spacing().interact_size.y;
         let r = ui
             .add_sized([44.0, height], drag)
-            .on_hover_text("Iniciativa. Clique para escrever.");
+            .on_hover_text(format!("{name}. Clique para escrever."));
         if r.changed() {
             self.initiative.insert(id, value);
         }

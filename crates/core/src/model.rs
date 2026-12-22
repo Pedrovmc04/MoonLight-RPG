@@ -6,6 +6,8 @@ use thiserror::Error;
 use crate::{
     dice::{DiceError, Mode, Roll},
     library::Proposed,
+    light::WallId,
+    pieces::{DeckId, Macro, MacroId, PieceError, TableId},
     scene::{MarkId, Pt, SceneError, Shape, TokenId},
     sheet::{Change, RollRef, Sheet, SheetError, SheetId, TemplateRef, template::TemplateError},
 };
@@ -51,6 +53,11 @@ pub enum Audience {
 pub enum Body {
     Text(String),
     Roll(Roll),
+    /// Sorteio de uma tabela ou carta mostrada.
+    Drawn {
+        title: String,
+        lines: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +142,26 @@ pub enum Action {
     RollInitiative(TokenId),
     /// Termina o turno de um token próprio.
     EndTurn,
+    /// Abre ou fecha uma porta à vista e ao alcance.
+    UseDoor(WallId),
+    RollTable {
+        table: TableId,
+        secret: bool,
+    },
+    /// Cria ou muda uma macro própria.
+    SaveMacro(Macro),
+    DeleteMacro(MacroId),
+    RunMacro(MacroId),
+    DrawCards {
+        deck: DeckId,
+        count: u32,
+    },
+    /// Usa uma carta da própria mão: mostra a todos ou descarta sem mostrar.
+    PlayCard {
+        deck: DeckId,
+        card: u16,
+        show: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
@@ -169,6 +196,14 @@ pub enum Reject {
     BadTemplate(String),
     #[error("{0}")]
     Scene(SceneError),
+    #[error("{0}")]
+    Piece(PieceError),
+}
+
+impl From<PieceError> for Reject {
+    fn from(e: PieceError) -> Self {
+        Self::Piece(e)
+    }
 }
 
 impl From<SceneError> for Reject {
@@ -199,7 +234,9 @@ impl From<DiceError> for Reject {
 pub fn authorize(who: PersonId, action: &Action) -> Result<(), Reject> {
     let gm_only = match action {
         Action::Say { .. } => false,
-        Action::Roll { secret, .. } | Action::RollSheet { secret, .. } => *secret,
+        Action::Roll { secret, .. }
+        | Action::RollSheet { secret, .. }
+        | Action::RollTable { secret, .. } => *secret,
         // De quem é a ficha, a mesa confere: aqui só se vê o papel.
         Action::NewSheet { .. }
         | Action::BringSheet { .. }
@@ -210,7 +247,13 @@ pub fn authorize(who: PersonId, action: &Action) -> Result<(), Reject> {
         | Action::RemoveMark(_)
         | Action::Ping(_)
         | Action::RollInitiative(_)
-        | Action::EndTurn => false,
+        | Action::EndTurn
+        | Action::UseDoor(_)
+        | Action::SaveMacro(_)
+        | Action::DeleteMacro(_)
+        | Action::RunMacro(_)
+        | Action::DrawCards { .. }
+        | Action::PlayCard { .. } => false,
         Action::AddMark { hidden: true, .. }
         | Action::Remove(_)
         | Action::Readmit(_)

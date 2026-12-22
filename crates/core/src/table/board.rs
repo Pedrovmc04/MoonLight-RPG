@@ -4,6 +4,7 @@
 //! disso vão à rede. O mapa sai por `next_tile`, em pedaços já sem o que a névoa cobre.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     sync::{Mutex, OnceLock, PoisonError},
 };
@@ -12,6 +13,7 @@ use image::RgbImage;
 
 use super::*;
 use crate::{
+    light::{Light, LightId, Sheet as LightSheet, Wall, WallId},
     scene::{
         BoardUpdate, Combat, CombatView, Condition, Encounter, EncounterId, Fighter, FighterView,
         Fog, FogShape, Life, LifeRule, LifeView, MAX_ENCOUNTERS, MAX_LIFE, MAX_MARKS,
@@ -19,7 +21,11 @@ use crate::{
         SceneId, SceneView, Seed, Shape, Size, Token, TokenId, TokenView, check_map, cut_tile,
         decode_map, portrait, tile_count, tile_mark, tile_rect,
     },
-    sheet::{Computed, Value, template::Kind},
+    sheet::{
+        Computed, Value,
+        formula::Lookup,
+        template::{Combat as CombatRules, Kind},
+    },
     store::BoardRow,
 };
 
@@ -27,10 +33,24 @@ const MAX_UNDO: usize = 100;
 /// Quanto cabe em uma mensagem só, com folga.
 const TOKENS_AT_ONCE: usize = 100;
 const MARKS_AT_ONCE: usize = 40;
-/// Campo da ficha que rola a iniciativa.
-const INITIATIVE: &str = "iniciativa";
+
+mod sight;
+use sight::Sums;
 
 type Result<T, E = GmError> = std::result::Result<T, E>;
+
+/// O ajuste de iniciativa de um token sem ficha, para a conta das criaturas.
+struct Own(i64);
+
+impl Lookup for Own {
+    fn field(&self, _: &str) -> i64 {
+        self.0
+    }
+
+    fn sum(&self, _: &str, _: &str) -> i64 {
+        0
+    }
+}
 
 /// Uma mudança que se desfaz: o que havia e o que ficou.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,10 +58,14 @@ type Result<T, E = GmError> = std::result::Result<T, E>;
 enum Edit {
     Token(TokenId, Option<Token>, Option<Token>),
     Mark(MarkId, Option<Mark>, Option<Mark>),
-    Scene(Box<Scene>, Box<Scene>),
-    Fog(SceneId, Fog, Fog),
+    Scene(SceneId, Option<Box<Scene>>, Option<Box<Scene>>),
+    Fog(SceneId, Option<Fog>, Option<Fog>),
+    Explored(SceneId, Vec<(PlayerId, Fog)>, Vec<(PlayerId, Fog)>),
+    Active(Option<SceneId>, Option<SceneId>),
     Combat(Option<Combat>, Option<Combat>),
     Field(SheetId, String, i64, i64),
+    Wall(WallId, Option<Wall>, Option<Wall>),
+    Light(LightId, Option<Light>, Option<Light>),
 }
 
 impl Edit {
@@ -49,10 +73,14 @@ impl Edit {
         match self {
             Self::Token(id, a, b) => Self::Token(id, b, a),
             Self::Mark(id, a, b) => Self::Mark(id, b, a),
-            Self::Scene(a, b) => Self::Scene(b, a),
+            Self::Scene(id, a, b) => Self::Scene(id, b, a),
+            Self::Explored(id, a, b) => Self::Explored(id, b, a),
+            Self::Active(a, b) => Self::Active(b, a),
             Self::Fog(id, a, b) => Self::Fog(id, b, a),
             Self::Combat(a, b) => Self::Combat(b, a),
             Self::Field(sheet, field, a, b) => Self::Field(sheet, field, b, a),
+            Self::Wall(id, a, b) => Self::Wall(id, b, a),
+            Self::Light(id, a, b) => Self::Light(id, b, a),
         }
     }
 }
@@ -63,6 +91,8 @@ pub(super) struct Shown {
     view: View,
     /// Marca de cada pedaço do mapa que está com ela.
     tiles: HashMap<u32, u64>,
+    /// O que do mapa pode ir a ela: névoa e áreas exploradas. `None`: tudo.
+    open: Option<Fog>,
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -70,7 +100,28 @@ struct View {
     scene: Option<SceneView>,
     tokens: BTreeMap<TokenId, TokenView>,
     marks: BTreeMap<MarkId, MarkView>,
+    walls: BTreeMap<WallId, Wall>,
+    lights: BTreeMap<LightId, Light>,
     combat: Option<CombatView>,
+}
+
+/// O que uma pessoa alcança em uma cena.
+#[derive(Default)]
+pub(super) struct Eyes {
+    /// Do mapa, o que já pode ver. `None`: tudo.
+    pub open: Option<Fog>,
+    /// O que vê agora, com quanta luz. `None`: não depende disso.
+    pub now: Option<LightSheet>,
+}
+
+/// O que saiu e o que entrou ou mudou de um mapa para outro.
+fn changes<K: Ord + Copy, V: PartialEq + Clone>(
+    old: &BTreeMap<K, V>,
+    new: &BTreeMap<K, V>,
+) -> (Vec<K>, Vec<V>) {
+    let gone = old.keys().filter(|k| !new.contains_key(k)).copied();
+    let fresh = new.iter().filter(|(k, v)| old.get(k) != Some(v));
+    (gone.collect(), fresh.map(|(_, v)| v.clone()).collect())
 }
 
 impl Shown {
@@ -93,25 +144,12 @@ impl Shown {
         let empty = View::default();
         // Em uma cena nova, quem recebe começa do zero.
         let base = if fresh { &empty } else { old };
-        let gone = |now: bool, was: bool| was && !now;
-        first.tokens_gone = base.tokens.keys().copied().collect();
-        first
-            .tokens_gone
-            .retain(|t| gone(view.tokens.contains_key(t), true));
-        first.marks_gone = base.marks.keys().copied().collect();
-        first
-            .marks_gone
-            .retain(|m| gone(view.marks.contains_key(m), true));
-        let tokens = view.tokens.values();
-        let tokens: Vec<_> = tokens
-            .filter(|t| base.tokens.get(&t.id) != Some(t))
-            .cloned()
-            .collect();
-        let marks = view.marks.values();
-        let marks: Vec<_> = marks
-            .filter(|m| base.marks.get(&m.id) != Some(m))
-            .cloned()
-            .collect();
+        let (gone, tokens) = changes(&base.tokens, &view.tokens);
+        first.tokens_gone = gone;
+        let (gone, marks) = changes(&base.marks, &view.marks);
+        first.marks_gone = gone;
+        (first.walls_gone, first.walls) = changes(&base.walls, &view.walls);
+        (first.lights_gone, first.lights) = changes(&base.lights, &view.lights);
         let mut updates = vec![first];
         updates.extend(tokens.chunks(TOKENS_AT_ONCE).map(|t| BoardUpdate {
             tokens: t.to_vec(),
@@ -187,6 +225,13 @@ pub(super) struct Boards {
     looking: Option<SceneId>,
     combat: Option<Combat>,
     life_rule: LifeRule,
+    walls: BTreeMap<WallId, Wall>,
+    lights: BTreeMap<LightId, Light>,
+    /// O que cada jogador já viu de cada cena.
+    explored: HashMap<(SceneId, PlayerId), Fog>,
+    /// Token por cujos olhos o mestre está olhando.
+    peek: Option<TokenId>,
+    sums: RefCell<Sums>,
     shown: Shown,
     undo: Vec<Vec<Edit>>,
     redo: Vec<Vec<Edit>>,
@@ -227,6 +272,23 @@ impl Boards {
             looking: active.or_else(|| scenes.values().min_by_key(|s| s.order).map(|s| s.id)),
             combat,
             life_rule: saved.life_rule,
+            walls: (saved.walls.into_iter())
+                .filter(|w| known(&w.scene))
+                .map(|w| (w.id, w))
+                .collect(),
+            lights: (saved.lights.into_iter())
+                .filter(|l| known(&l.scene))
+                .map(|l| (l.id, l))
+                .collect(),
+            explored: (saved.explored.iter())
+                .filter_map(|(id, player, runs)| {
+                    let scene = scenes.get(id)?;
+                    let mask = Fog::from_runs(scene.width, scene.height, runs)?;
+                    Some(((*id, *player), mask))
+                })
+                .collect(),
+            peek: None,
+            sums: RefCell::default(),
             shown: Shown::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -261,6 +323,9 @@ pub struct SceneList {
     pub life_rule: LifeRule,
     pub can_undo: bool,
     pub can_redo: bool,
+    /// Modelo que dita o combate, e o que ele diz.
+    pub system: String,
+    pub rules: CombatRules,
 }
 
 /// Vistas e envio.
@@ -272,30 +337,24 @@ impl Table {
         }
     }
 
-    /// Campo de vida da ficha: o primeiro do painel que tem um máximo.
+    /// Campo de vida da ficha, como o modelo dela diz.
     fn life_field(&self, sheet: SheetId) -> Option<(String, Life)> {
         let room = self.sheets.get(&sheet)?;
         let template = self.templates.get(&room.sheet.template)?;
-        let (field, maximum) = template.panel.iter().find_map(|entry| {
-            let field = template.field(&entry.field)?;
-            match &field.kind {
-                Kind::Number {
-                    maximum: Some(maximum),
-                    ..
-                } => Some((field, template.field(maximum)?)),
-                _ => None,
-            }
-        })?;
-        let number = |field| match room.sheet.value(field) {
-            Some(Value::Number(n)) => n.clamp(0, i64::from(MAX_LIFE)) as i32,
-            _ => 0,
+        let field = template.field(template.combat.life.as_ref()?)?;
+        let Kind::Number {
+            maximum: Some(maximum),
+            ..
+        } = &field.kind
+        else {
+            return None;
         };
+        let computed = Computed::new(template, &room.sheet);
+        let number = |id: &str| computed.get(id).clamp(0, i64::from(MAX_LIFE)) as i32;
         let life = Life {
-            now: number(field),
+            now: number(&field.id),
             max: number(maximum).max(1),
-            temp: template
-                .field(&format!("{}_temp", field.id))
-                .map_or(0, number),
+            temp: template.combat.temp.as_deref().map_or(0, number),
         };
         Some((field.id.clone(), life))
     }
@@ -312,17 +371,13 @@ impl Table {
     }
 
     /// Se esta pessoa pode saber que o token existe.
-    fn sees_token(&self, viewer: PersonId, token: &Token) -> bool {
+    fn sees_token(&self, viewer: PersonId, token: &Token, eyes: &Eyes) -> bool {
         let PersonId::Player(player) = viewer else {
             return true;
         };
-        let Some(scene) = self.boards.scenes.get(&token.scene) else {
-            return false;
-        };
         self.boards.active == Some(token.scene)
             && !token.hidden
-            && (self.owner_of(token) == Some(player)
-                || self.fog_of(scene).is_none_or(|f| f.shows(token.at)))
+            && (self.owner_of(token) == Some(player) || self.reaches(eyes, token))
     }
 
     fn view_token(&self, viewer: PersonId, token: &Token) -> TokenView {
@@ -355,6 +410,10 @@ impl Table {
     }
 
     fn view(&self, viewer: PersonId) -> View {
+        self.view_with(viewer, &self.eyes(viewer))
+    }
+
+    fn view_with(&self, viewer: PersonId, eyes: &Eyes) -> View {
         let gm = viewer == PersonId::Gm;
         let shown = if gm {
             self.boards.looking
@@ -364,10 +423,10 @@ impl Table {
         let Some(scene) = shown.and_then(|s| self.boards.scenes.get(&s)) else {
             return View::default();
         };
-        let fog = self.fog_of(scene);
+        let fog = eyes.open.as_ref();
         let tokens = self.boards.tokens.values();
         let tokens: BTreeMap<_, _> = tokens
-            .filter(|t| t.scene == scene.id && self.sees_token(viewer, t))
+            .filter(|t| t.scene == scene.id && self.sees_token(viewer, t, eyes))
             .map(|t| (t.id, self.view_token(viewer, t)))
             .collect();
         let marks = self.boards.marks.values().filter(|m| {
@@ -391,6 +450,8 @@ impl Table {
         let combat = combat.filter(|c| c.scene == scene.id).map(|c| CombatView {
             round: c.round,
             turn: c.turn.filter(|t| tokens.contains_key(t)),
+            label: self.rules().label,
+            waiting: c.is_waiting(),
             fighters: c
                 .fighters
                 .iter()
@@ -415,7 +476,13 @@ impl Table {
                 grid: scene.grid,
                 scale: scene.scale,
                 fog: fog.map(Fog::runs),
+                light: eyes.now.as_ref().map(LightSheet::runs),
             }),
+            walls: self.walls_for(viewer, scene, eyes),
+            lights: (self.boards.lights.values())
+                .filter(|l| gm && l.scene == scene.id)
+                .map(|l| (l.id, l.clone()))
+                .collect(),
             marks: marks.collect(),
             tokens,
             combat,
@@ -425,7 +492,10 @@ impl Table {
     /// Tabuleiro para quem está entrando.
     pub(super) fn first_board(&self, id: PlayerId) -> (Shown, Vec<HostMsg>) {
         let mut shown = Shown::default();
-        let updates = shown.update(self.view(PersonId::Player(id)));
+        let viewer = PersonId::Player(id);
+        let eyes = self.eyes(viewer);
+        let updates = shown.update(self.view_with(viewer, &eyes));
+        shown.open = eyes.open;
         // Sempre vai algo, para quem volta esquecer a cena que tinha.
         let reset = BoardUpdate {
             scene: Some(None),
@@ -444,11 +514,15 @@ impl Table {
         }
         let mut messages = Vec::new();
         for id in self.seats.keys().copied().collect::<Vec<_>>() {
-            let view = self.view(PersonId::Player(id));
+            self.explore(id);
+            let viewer = PersonId::Player(id);
+            let eyes = self.eyes(viewer);
+            let view = self.view_with(viewer, &eyes);
             let Some(seat) = self.seats.get_mut(&id) else {
                 continue;
             };
             let updates = seat.board.update(view);
+            seat.board.open = eyes.open;
             if updates.iter().any(|u| u.scene.is_some()) {
                 seat.tiles.notify_one();
             }
@@ -470,6 +544,8 @@ impl Table {
             life_rule: self.boards.life_rule,
             can_undo: !self.boards.undo.is_empty(),
             can_redo: !self.boards.redo.is_empty(),
+            system: self.system.clone(),
+            rules: self.rules(),
         }
     }
 
@@ -484,7 +560,8 @@ impl Table {
         }
         let scene = self.boards.scenes.get(&self.boards.active?)?;
         let map = scene.map?;
-        let fog = self.fog_of(scene);
+        // Toda mudança refaz esta máscara antes de soltar a trava da mesa.
+        let fog = self.seats[&id].board.open.as_ref();
         let own = self
             .boards
             .tokens
@@ -532,16 +609,15 @@ impl Table {
         if !self.is_seated(id, conn) {
             return false;
         }
-        let Some(scene) = self
-            .boards
-            .active
-            .and_then(|s| self.boards.scenes.get(&s))
-            .filter(|s| s.map == Some(job.map))
-        else {
+        let active = self.boards.active.and_then(|s| self.boards.scenes.get(&s));
+        if active.is_none_or(|s| s.map != Some(job.map)) {
+            return false;
+        }
+        let Some(seat) = self.seats.get_mut(&id) else {
             return false;
         };
-        let same = tile_mark(self.fog_of(scene), job.rect) == Some(job.mark);
-        if same && let Some(seat) = self.seats.get_mut(&id) {
+        let same = tile_mark(seat.board.open.as_ref(), job.rect) == Some(job.mark);
+        if same {
             seat.board.tiles.insert(job.index, job.mark);
         }
         same
@@ -563,45 +639,86 @@ impl Table {
             .filter(|e| match e {
                 Edit::Token(_, a, b) => a != b,
                 Edit::Mark(_, a, b) => a != b,
-                Edit::Scene(a, b) => a != b,
+                Edit::Scene(_, a, b) => a != b,
+                Edit::Explored(_, a, b) => a != b,
+                Edit::Active(a, b) => a != b,
                 Edit::Fog(_, a, b) => a != b,
                 Edit::Combat(a, b) => a != b,
                 Edit::Field(_, _, a, b) => a != b,
+                Edit::Wall(_, a, b) => a != b,
+                Edit::Light(_, a, b) => a != b,
             })
             .collect();
         if edits.is_empty() {
             return Ok(());
         }
-        let rows: Vec<_> = edits
-            .iter()
-            .filter_map(|e| {
-                Some(match e {
-                    Edit::Token(id, _, None) => BoardRow::NoToken(*id),
-                    Edit::Token(_, _, Some(t)) => BoardRow::Token(t),
-                    Edit::Mark(id, _, None) => BoardRow::NoMark(*id),
-                    Edit::Mark(_, _, Some(m)) => BoardRow::Mark(m),
-                    Edit::Scene(_, s) => BoardRow::Scene(s),
-                    Edit::Fog(id, _, fog) => BoardRow::Fog(*id, fog),
-                    Edit::Combat(_, c) => BoardRow::Combat(c.as_ref()),
-                    Edit::Field(..) => return None,
-                })
-            })
-            .collect();
+        let mut rows = Vec::new();
+        // A cena vem antes do que mora nela.
+        for edit in &edits {
+            match edit {
+                Edit::Scene(id, _, None) => rows.push(BoardRow::NoScene(*id)),
+                Edit::Scene(_, _, Some(s)) => rows.push(BoardRow::Scene(s)),
+                _ => {}
+            }
+        }
+        for edit in &edits {
+            rows.push(match edit {
+                Edit::Token(id, _, None) => BoardRow::NoToken(*id),
+                Edit::Token(_, _, Some(t)) => BoardRow::Token(t),
+                Edit::Mark(id, _, None) => BoardRow::NoMark(*id),
+                Edit::Mark(_, _, Some(m)) => BoardRow::Mark(m),
+                Edit::Wall(id, _, None) => BoardRow::NoWall(*id),
+                Edit::Wall(_, _, Some(w)) => BoardRow::Wall(w),
+                Edit::Light(id, _, None) => BoardRow::NoLight(*id),
+                Edit::Light(_, _, Some(l)) => BoardRow::Light(l),
+                Edit::Fog(id, _, Some(fog)) => BoardRow::Fog(*id, fog),
+                Edit::Active(_, id) => BoardRow::Active(*id),
+                Edit::Combat(_, c) => BoardRow::Combat(c.as_ref()),
+                Edit::Explored(id, _, all) => {
+                    rows.push(BoardRow::NoExplored(*id));
+                    rows.extend(
+                        all.iter()
+                            .map(|(p, mask)| BoardRow::Explored(*id, *p, mask)),
+                    );
+                    continue;
+                }
+                Edit::Fog(_, _, None) | Edit::Scene(..) | Edit::Field(..) => continue,
+            });
+        }
         self.store.save_board(&rows)?;
         for edit in &edits {
             match edit.clone() {
                 Edit::Token(id, _, t) => put(&mut self.boards.tokens, id, t),
                 Edit::Mark(id, _, m) => put(&mut self.boards.marks, id, m),
-                Edit::Scene(_, s) => {
-                    self.boards.scenes.insert(s.id, *s);
+                Edit::Scene(id, _, None) => {
+                    self.boards.scenes.remove(&id);
                 }
-                Edit::Fog(id, _, fog) => {
+                Edit::Scene(id, old, Some(s)) => {
+                    self.boards.scenes.insert(id, *s);
+                    if old.is_none() {
+                        // Voltou por um desfazer: é o que o mestre quer ver.
+                        self.boards.looking = Some(id);
+                    }
+                }
+                Edit::Fog(id, _, Some(fog)) => {
                     self.boards.fogs.insert(id, fog);
                 }
+                Edit::Fog(id, _, None) => {
+                    self.boards.fogs.remove(&id);
+                }
+                Edit::Explored(id, _, all) => {
+                    self.boards.explored.retain(|(s, _), _| *s != id);
+                    let all = all.into_iter().map(|(p, mask)| ((id, p), mask));
+                    self.boards.explored.extend(all);
+                }
+                Edit::Active(_, id) => self.boards.active = id,
                 Edit::Combat(_, c) => self.boards.combat = c,
                 Edit::Field(sheet, field, _, n) => self.set_field(sheet, field, n)?,
+                Edit::Wall(id, _, w) => put(&mut self.boards.walls, id, w),
+                Edit::Light(id, _, l) => put(&mut self.boards.lights, id, l),
             }
         }
+        self.settle();
         if remember {
             self.boards.redo.clear();
             self.boards.undo.push(edits);
@@ -612,6 +729,32 @@ impl Table {
         self.sync_boards();
         self.announce_scenes();
         Ok(())
+    }
+
+    /// Depois de cenas que mudam de tamanho, somem ou voltam, acerta o que depende delas.
+    fn settle(&mut self) {
+        let Boards {
+            scenes,
+            fogs,
+            explored,
+            looking,
+            active,
+            ..
+        } = &mut self.boards;
+        for scene in scenes.values() {
+            let blank = Fog::new(scene.width, scene.height);
+            let size = blank.size();
+            let fog = fogs.entry(scene.id).or_insert_with(|| blank.clone());
+            if fog.size() != size {
+                *fog = blank;
+            }
+            explored.retain(|(id, _), mask| *id != scene.id || mask.size() == size);
+        }
+        *active = active.filter(|id| scenes.contains_key(id));
+        if looking.is_none_or(|id| !scenes.contains_key(&id)) {
+            let first = scenes.values().min_by_key(|s| s.order).map(|s| s.id);
+            *looking = active.or(first);
+        }
     }
 
     fn set_field(&mut self, sheet: SheetId, field: String, n: i64) -> Result<()> {
@@ -634,9 +777,14 @@ impl Table {
         match edit {
             Edit::Token(id, _, after) => self.boards.tokens.get(id) == after.as_ref(),
             Edit::Mark(id, _, after) => self.boards.marks.get(id) == after.as_ref(),
-            Edit::Scene(_, after) => self.boards.scenes.get(&after.id) == Some(after),
-            Edit::Fog(id, _, after) => self.boards.fogs.get(id) == Some(after),
+            Edit::Scene(id, _, after) => self.boards.scenes.get(id) == after.as_deref(),
+            Edit::Fog(id, _, after) => self.boards.fogs.get(id) == after.as_ref(),
+            // O que os jogadores exploram depois não impede de voltar.
+            Edit::Explored(..) => true,
+            Edit::Active(_, after) => self.boards.active == *after,
             Edit::Combat(_, after) => self.boards.combat == *after,
+            Edit::Wall(id, _, after) => self.boards.walls.get(id) == after.as_ref(),
+            Edit::Light(id, _, after) => self.boards.lights.get(id) == after.as_ref(),
             Edit::Field(sheet, field, _, after) => self.sheets.get(sheet).is_some_and(|room| {
                 let template = &self.templates[&room.sheet.template];
                 let value = template.field(field).and_then(|f| room.sheet.value(f));
@@ -687,11 +835,6 @@ impl Table {
 
     pub fn redo(&mut self) -> Result<()> {
         self.step(false)
-    }
-
-    fn forget_steps(&mut self) {
-        self.boards.undo.clear();
-        self.boards.redo.clear();
     }
 
     fn scene(&self, id: SceneId) -> Result<&Scene> {
@@ -774,12 +917,41 @@ impl Table {
         if !scene.fits() {
             return Err(SceneError::BadValue.into());
         }
-        self.commit(vec![Edit::Scene(old.into(), scene.into())], true)
+        let mut edits = Vec::new();
+        if scene.grid != old.grid {
+            edits = self.refit(&scene);
+        }
+        edits.push(Edit::Scene(scene.id, Some(old.into()), Some(scene.into())));
+        self.commit(edits, true)
+    }
+
+    /// Encaixa todos os tokens em uma grade nova, sem empilhar os que estavam separados.
+    fn refit(&self, scene: &Scene) -> Vec<Edit> {
+        let mut placed: Vec<Token> = Vec::new();
+        for token in self.tokens_in(scene.id) {
+            let mut token = token.clone();
+            let stacked = |t: &&Token| t.id != token.id && t.at == token.at;
+            let snapped = scene.grid.snap(token.at, token.size);
+            token.at = if self.tokens_in(scene.id).any(|t| stacked(&t)) && scene.holds(snapped) {
+                snapped
+            } else {
+                spot_near(scene, token.at, token.size, |p| {
+                    crowded(scene, placed.iter(), p, token.size)
+                })
+            };
+            placed.push(token);
+        }
+        let edits = placed.into_iter().map(|t| {
+            let old = self.boards.tokens.get(&t.id).cloned();
+            Edit::Token(t.id, old, Some(t))
+        });
+        edits.collect()
     }
 
     /// Põe ou tira a imagem de fundo. A névoa volta a cobrir tudo.
     pub fn set_map(&mut self, id: SceneId, bytes: Option<&[u8]>) -> Result<()> {
-        let mut scene = self.scene(id)?.clone();
+        let old = self.scene(id)?.clone();
+        let mut scene = old.clone();
         (scene.map, scene.width, scene.height) = match bytes {
             Some(bytes) => {
                 let (width, height) = check_map(bytes)?;
@@ -789,29 +961,31 @@ impl Table {
             }
             None => (None, crate::scene::BLANK.0, crate::scene::BLANK.1),
         };
-        let fog = Fog::new(scene.width, scene.height);
         let clamp = |v: i32, max: u32| v.clamp(0, max as i32);
-        let moved: Vec<Token> = self
-            .tokens_in(id)
-            .filter(|t| !scene.holds(t.at))
-            .map(|t| {
-                let mut t = t.clone();
-                t.at = Pt::new(clamp(t.at.x, scene.width), clamp(t.at.y, scene.height));
-                t
-            })
-            .collect();
-        let mut rows = vec![BoardRow::Scene(&scene), BoardRow::Fog(id, &fog)];
-        rows.extend(moved.iter().map(BoardRow::Token));
-        self.store.save_board(&rows)?;
-        self.boards
-            .tokens
-            .extend(moved.into_iter().map(|t| (t.id, t)));
-        self.boards.fogs.insert(id, fog);
-        self.boards.scenes.insert(id, scene);
-        self.forget_steps();
-        self.sync_boards();
-        self.announce_scenes();
-        Ok(())
+        let mut edits: Vec<Edit> = Vec::new();
+        for token in self.tokens_in(id).filter(|t| !scene.holds(t.at)) {
+            let mut moved = token.clone();
+            moved.at = Pt::new(
+                clamp(token.at.x, scene.width),
+                clamp(token.at.y, scene.height),
+            );
+            edits.push(Edit::Token(token.id, Some(token.clone()), Some(moved)));
+        }
+        let fog = Fog::new(scene.width, scene.height);
+        let known = self.boards.fogs.get(&id).cloned();
+        edits.push(Edit::Fog(id, known, Some(fog)));
+        edits.push(Edit::Explored(id, self.explored_in(id), Vec::new()));
+        edits.push(Edit::Scene(id, Some(old.into()), Some(scene.into())));
+        self.commit(edits, true)
+    }
+
+    fn explored_in(&self, scene: SceneId) -> Vec<(PlayerId, Fog)> {
+        let all = self
+            .boards
+            .explored
+            .iter()
+            .filter(|((s, _), _)| *s == scene);
+        all.map(|((_, p), mask)| (*p, mask.clone())).collect()
     }
 
     /// Troca de lugar com a vizinha na barra.
@@ -819,42 +993,45 @@ impl Table {
         self.scene(id)?;
         let mut order: Vec<_> = self.boards.scenes.values().collect();
         order.sort_by_key(|s| (s.order, s.id));
-        let mut order: Vec<_> = order.into_iter().cloned().collect();
+        let mut order: Vec<Scene> = order.into_iter().cloned().collect();
         let at = order.iter().position(|s| s.id == id).unwrap_or(0);
         let other = if later { at + 1 } else { at.wrapping_sub(1) };
         if other >= order.len() {
             return Ok(());
         }
         order.swap(at, other);
-        for (n, scene) in order.iter_mut().enumerate() {
+        let edits = order.into_iter().enumerate().map(|(n, mut scene)| {
+            let old = scene.clone();
             scene.order = n as u32;
-        }
-        let rows: Vec<_> = order.iter().map(BoardRow::Scene).collect();
-        self.store.save_board(&rows)?;
-        self.boards.scenes = order.into_iter().map(|s| (s.id, s)).collect();
-        self.forget_steps();
-        self.announce_scenes();
-        Ok(())
+            Edit::Scene(old.id, Some(old.into()), Some(scene.into()))
+        });
+        self.commit(edits.collect(), true)
     }
 
+    /// Leva junto tudo que está nela. Dá para desfazer enquanto a sala estiver aberta.
     pub fn delete_scene(&mut self, id: SceneId) -> Result<()> {
-        self.scene(id)?;
-        self.store.save_board(&[BoardRow::NoScene(id)])?;
-        self.boards.scenes.remove(&id);
-        self.boards.fogs.remove(&id);
-        self.boards.tokens.retain(|_, t| t.scene != id);
-        self.boards.marks.retain(|_, m| m.scene != id);
-        self.boards.active = self.boards.active.filter(|a| *a != id);
-        self.boards.looking = self
-            .boards
-            .looking
-            .filter(|a| *a != id)
-            .or(self.boards.active);
-        self.boards.combat = self.boards.combat.take().filter(|c| c.scene != id);
-        self.forget_steps();
-        self.sync_boards();
-        self.announce_scenes();
-        Ok(())
+        let old = self.scene(id)?.clone();
+        let b = &self.boards;
+        let mut edits = vec![
+            Edit::Scene(id, Some(old.into()), None),
+            Edit::Fog(id, b.fogs.get(&id).cloned(), None),
+            Edit::Explored(id, self.explored_in(id), Vec::new()),
+        ];
+        let tokens = self.tokens_in(id);
+        edits.extend(tokens.map(|t| Edit::Token(t.id, Some(t.clone()), None)));
+        let marks = b.marks.values().filter(|m| m.scene == id);
+        edits.extend(marks.map(|m| Edit::Mark(m.id, Some(m.clone()), None)));
+        let walls = b.walls.values().filter(|w| w.scene == id);
+        edits.extend(walls.map(|w| Edit::Wall(w.id, Some(w.clone()), None)));
+        let lights = b.lights.values().filter(|l| l.scene == id);
+        edits.extend(lights.map(|l| Edit::Light(l.id, Some(l.clone()), None)));
+        if b.combat.as_ref().is_some_and(|c| c.scene == id) {
+            edits.push(Edit::Combat(b.combat.clone(), None));
+        }
+        if b.active == Some(id) {
+            edits.push(Edit::Active(b.active, None));
+        }
+        self.commit(edits, true)
     }
 
     pub fn paint_fog(&mut self, id: SceneId, shape: &FogShape, open: bool) -> Result<()> {
@@ -870,7 +1047,7 @@ impl Table {
         let before = self.boards.fogs[&id].clone();
         let mut after = before.clone();
         change(&mut after);
-        self.commit(vec![Edit::Fog(id, before, after)], true)
+        self.commit(vec![Edit::Fog(id, Some(before), Some(after))], true)
     }
 
     pub fn set_life_rule(&mut self, rule: LifeRule) -> Result<()> {
@@ -887,6 +1064,48 @@ impl Table {
         self.store.put_image(id, &portrait(bytes)?)?;
         Ok(id)
     }
+}
+
+fn crowded<'a>(
+    scene: &Scene,
+    mut tokens: impl Iterator<Item = &'a Token>,
+    p: Pt,
+    size: Size,
+) -> bool {
+    tokens.any(|t| {
+        let gap = f64::from(t.size.cells() + size.cells()) / 2.0 * scene.grid.side() * 0.95;
+        f64::from((t.at.x - p.x).abs()) < gap && f64::from((t.at.y - p.y).abs()) < gap
+    })
+}
+
+/// Encaixe livre mais perto do ponto, em anéis cada vez maiores.
+fn spot_near(scene: &Scene, at: Pt, size: Size, busy: impl Fn(Pt) -> bool) -> Pt {
+    let inside = |p: Pt| {
+        Pt::new(
+            p.x.clamp(0, scene.width as i32),
+            p.y.clamp(0, scene.height as i32),
+        )
+    };
+    let start = scene.grid.snap(inside(at), size);
+    let step = scene.grid.side() * f64::from(size.cells().max(1.0));
+    for ring in 0..16i32 {
+        for dy in -ring..=ring {
+            for dx in -ring..=ring {
+                if dx.abs().max(dy.abs()) != ring {
+                    continue;
+                }
+                let near = Pt::new(
+                    start.x + (f64::from(dx) * step) as i32,
+                    start.y + (f64::from(dy) * step) as i32,
+                );
+                let spot = scene.grid.snap(near, size);
+                if scene.holds(spot) && !busy(spot) {
+                    return spot;
+                }
+            }
+        }
+    }
+    inside(start)
 }
 
 /// Tokens e encontros.
@@ -956,6 +1175,8 @@ impl Table {
             initiative: 0,
             conditions: Vec::new(),
             monster: None,
+            sight: known.map(|t| t.sight).unwrap_or_default(),
+            glow: known.and_then(|t| t.glow),
         };
         let token_id = token.id;
         self.commit(vec![Edit::Token(token_id, None, Some(token))], true)?;
@@ -976,40 +1197,8 @@ impl Table {
     }
 
     fn free_spot(&self, scene: &Scene, at: Pt, size: Size, new: &[Token]) -> Pt {
-        let side = scene.grid.side();
-        let inside = |p: Pt| {
-            Pt::new(
-                p.x.clamp(0, scene.width as i32),
-                p.y.clamp(0, scene.height as i32),
-            )
-        };
-        let start = scene.grid.snap(inside(at), size);
-        let busy = |p: Pt| {
-            self.tokens_in(scene.id).chain(new).any(|t| {
-                let gap = f64::from(t.size.cells() + size.cells()) / 2.0 * side * 0.95;
-                f64::from((t.at.x - p.x).abs()) < gap && f64::from((t.at.y - p.y).abs()) < gap
-            })
-        };
-        // Anéis cada vez maiores em volta do ponto pedido.
-        let step = side * f64::from(size.cells().max(1.0));
-        for ring in 0..16i32 {
-            for dy in -ring..=ring {
-                for dx in -ring..=ring {
-                    if dx.abs().max(dy.abs()) != ring {
-                        continue;
-                    }
-                    let near = Pt::new(
-                        start.x + (f64::from(dx) * step) as i32,
-                        start.y + (f64::from(dy) * step) as i32,
-                    );
-                    let spot = scene.grid.snap(near, size);
-                    if scene.holds(spot) && !busy(spot) {
-                        return spot;
-                    }
-                }
-            }
-        }
-        inside(start)
+        let others = || self.tokens_in(scene.id).chain(new);
+        spot_near(scene, at, size, |p| crowded(scene, others(), p, size))
     }
 
     /// Troca dados de um token. Cena e lugar mudam por outros caminhos.
@@ -1036,6 +1225,7 @@ impl Table {
             let old = self.known_token(*id)?.clone();
             let mut token = old.clone();
             token.at = self.landing(&old, *to)?;
+            self.walk(&old, token.at);
             edits.push(Edit::Token(*id, Some(old), Some(token)));
         }
         self.commit(edits, true)
@@ -1116,8 +1306,9 @@ impl Table {
                     continue;
                 };
                 let after = life.hurt(amount);
-                if after.temp != life.temp {
-                    let temp = format!("{field}_temp");
+                let room = &self.sheets[&sheet];
+                let temp = self.templates[&room.sheet.template].combat.temp.clone();
+                if let Some(temp) = temp.filter(|_| after.temp != life.temp) {
                     edits.push(Edit::Field(
                         sheet,
                         temp,
@@ -1229,17 +1420,50 @@ impl Table {
         let sheet = token.sheet.and_then(|s| self.sheets.get(&s));
         sheet.map_or(token.initiative, |room| {
             let template = &self.templates[&room.sheet.template];
-            Computed::new(template, &room.sheet)
-                .get(INITIATIVE)
-                .clamp(-99, 99) as i32
+            let tie = template.combat.tie.as_deref().unwrap_or_default();
+            let computed = Computed::new(template, &room.sheet);
+            computed.get(tie).clamp(-99, 99) as i32
         })
+    }
+
+    /// Regras de combate do sistema da mesa, na versão mais nova que houver aqui.
+    pub fn rules(&self) -> CombatRules {
+        let id = &self.system;
+        let own = self.templates.values().filter(|t| t.id == *id);
+        let known = self.catalog.latest(id);
+        let newest = own.chain(known).max_by_key(|t| t.version);
+        newest.map(|t| t.combat.clone()).unwrap_or_default()
+    }
+
+    pub fn system(&self) -> &str {
+        &self.system
+    }
+
+    /// Troca o sistema da mesa: iniciativa, criaturas sem ficha e condições. O modelo vai
+    /// junto para o arquivo da sala.
+    pub fn set_system(&mut self, id: &str) -> Result<()> {
+        let template = self.catalog.latest(id).cloned();
+        let template = template.ok_or(GmError::UnknownTemplate)?;
+        self.keep_template(&template)
+            .map_err(|_| GmError::UnknownTemplate)?;
+        self.store.set_system(id)?;
+        self.system = id.to_owned();
+        self.announce_scenes();
+        Ok(())
     }
 
     /// Abre o combate, se preciso, e põe estes tokens nele.
     pub fn join_combat(&mut self, scene: SceneId, ids: &[TokenId]) -> Result<()> {
         self.scene(scene)?;
         let combat = self.boards.combat.clone().filter(|c| c.scene == scene);
-        let mut combat = combat.unwrap_or_else(|| Combat::new(scene));
+        let mut combat = combat.unwrap_or_else(|| {
+            let rules = self.rules();
+            Combat {
+                low_first: rules.low_first,
+                each_round: rules.each_round,
+                ..Combat::new(scene)
+            }
+        });
         for id in ids {
             let token = self.known_token(*id)?;
             if token.scene == scene && combat.fighters.iter().all(|f| f.token != *id) {
@@ -1271,6 +1495,16 @@ impl Table {
     /// Rola para quem ainda não tem. Em grupo, criaturas iguais dividem o mesmo dado.
     pub fn roll_initiative(&mut self, grouped: bool, include_players: bool) -> Result<()> {
         let mut combat = self.combat()?;
+        self.roll_waiting(&mut combat, grouped, include_players)?;
+        self.save_combat(Some(combat), Vec::new())
+    }
+
+    fn roll_waiting(
+        &mut self,
+        combat: &mut Combat,
+        grouped: bool,
+        include_players: bool,
+    ) -> Result<()> {
         let mut groups: HashMap<(String, i32), i32> = HashMap::new();
         for i in 0..combat.fighters.len() {
             let fighter = combat.fighters[i].clone();
@@ -1293,7 +1527,7 @@ impl Table {
             combat.fighters[i].initiative = Some(value);
         }
         combat.sort();
-        self.save_combat(Some(combat), Vec::new())
+        Ok(())
     }
 
     /// Rola e mostra na conversa. As dos monstros ficam com o mestre.
@@ -1301,13 +1535,22 @@ impl Table {
         let from_sheet = token.sheet.and_then(|s| {
             let room = self.sheets.get(&s)?;
             let template = &self.templates[&room.sheet.template];
-            let field = RollRef::Field(INITIATIVE.into());
+            let field = RollRef::Field(template.combat.initiative.clone()?);
             room.sheet.roll(template, &field).ok()
         });
-        let (label, expr) = from_sheet.unwrap_or_else(|| {
-            let label = format!("{}: Iniciativa", token.name);
-            (label, format!("1d20{:+}", token.initiative))
-        });
+        let (label, expr) = match from_sheet {
+            Some(roll) => roll,
+            None => {
+                let rules = self.rules();
+                let own = i64::from(token.initiative);
+                let expr = rules
+                    .creature
+                    .render(|f| f.eval(&Own(own)), |_| String::new());
+                // Sem dados e sem ajuste não há o que rolar.
+                let Some(expr) = expr else { return Ok(0) };
+                (format!("{}: {}", token.name, rules.label), expr)
+            }
+        };
         let mut roll = Expr::parse(&expr)?.roll(&mut rand::rng());
         roll.label = Some(label);
         let total = roll.total.clamp(-999, 999) as i32;
@@ -1349,6 +1592,10 @@ impl Table {
             edits.push(Edit::Token(token.id, Some(old), Some(token)));
         }
         combat.advance();
+        if combat.is_waiting() {
+            // Rodada nova: as criaturas já rolam, cada jogador rola a sua.
+            self.roll_waiting(&mut combat, true, false)?;
+        }
         self.save_combat(Some(combat), edits)?;
         for text in over {
             self.notice(text);
@@ -1383,7 +1630,9 @@ impl Table {
     fn own_token(&self, who: PersonId, id: TokenId) -> Result<&Token, Reject> {
         let token = self.find_token(id).filter(|t| match who {
             PersonId::Gm => true,
-            PersonId::Player(p) => self.owner_of(t) == Some(p) && self.sees_token(who, t),
+            PersonId::Player(p) => {
+                self.owner_of(t) == Some(p) && !t.hidden && self.boards.active == Some(t.scene)
+            }
         });
         token.ok_or(SceneError::UnknownToken.into())
     }
@@ -1394,10 +1643,14 @@ impl Table {
         token.at = self.landing(&old, to)?;
         if who != PersonId::Gm {
             let scene = self.scene_for(who)?;
-            if self.fog_of(scene).is_some_and(|f| !f.shows(token.at)) {
+            if self.eyes(who).open.is_some_and(|f| !f.shows(token.at)) {
                 return Err(SceneError::Covered.into());
             }
+            if self.walled(scene, old.at, token.at) {
+                return Err(SceneError::Blocked.into());
+            }
         }
+        self.walk(&old, token.at);
         self.commit(vec![Edit::Token(id, Some(old), Some(token))], true)
             .map_err(|_| Reject::Storage)
     }
@@ -1413,7 +1666,7 @@ impl Table {
         let id = scene.id;
         let shape = shape.cleaned().ok_or(SceneError::BadValue)?;
         if who != PersonId::Gm
-            && let Some(fog) = self.fog_of(scene)
+            && let Some(fog) = self.eyes(who).open
             && !shape.anchors().iter().all(|p| fog.shows(*p))
         {
             return Err(SceneError::Covered.into());
@@ -1469,7 +1722,10 @@ impl Table {
         }
         if self.boards.active == Some(id) {
             let ping = HostMsg::Ping { at, name };
-            let seats = self.seats.keys().map(|p| (*p, ping.clone())).collect();
+            // Quem não conhece o lugar não fica sabendo dele pelo aviso.
+            let knows = |s: &Seat| s.board.open.as_ref().is_none_or(|o| o.shows(at));
+            let seats = self.seats.iter().filter(|(_, s)| knows(s));
+            let seats = seats.map(|(p, _)| (*p, ping.clone())).collect();
             self.deliver(seats);
         }
         Ok(())
@@ -1507,7 +1763,7 @@ mod tests {
 
     const RED: [u8; 3] = [200, 0, 0];
 
-    fn seed(name: &str, count: u8) -> Seed {
+    pub(super) fn seed(name: &str, count: u8) -> Seed {
         Seed {
             name: name.into(),
             count,
@@ -1522,26 +1778,31 @@ mod tests {
 
     /// O tabuleiro que uma pessoa monta com o que chega.
     #[derive(Default)]
-    struct Copy {
-        scene: Option<SceneView>,
-        tokens: BTreeMap<TokenId, TokenView>,
+    pub(super) struct Copy {
+        pub(super) scene: Option<SceneView>,
+        pub(super) walls: BTreeMap<WallId, Wall>,
+        pub(super) tokens: BTreeMap<TokenId, TokenView>,
         marks: BTreeMap<MarkId, MarkView>,
         combat: Option<CombatView>,
     }
 
     impl Copy {
-        fn take(&mut self, messages: Vec<HostMsg>) {
+        pub(super) fn take(&mut self, messages: Vec<HostMsg>) {
             for message in messages {
                 let HostMsg::Board(u) = message else { continue };
                 if let Some(scene) = u.scene {
                     if scene.as_ref().map(|s| s.id) != self.scene.as_ref().map(|s| s.id) {
                         self.tokens.clear();
                         self.marks.clear();
+                        self.walls.clear();
                     }
                     self.scene = scene;
                 }
                 self.tokens.extend(u.tokens.into_iter().map(|t| (t.id, t)));
                 self.marks.extend(u.marks.into_iter().map(|m| (m.id, m)));
+                self.walls.extend(u.walls.into_iter().map(|w| (w.id, w)));
+                self.walls.retain(|w, _| !u.walls_gone.contains(w));
+                assert!(u.lights.is_empty(), "luz é do mestre");
                 self.tokens.retain(|t, _| !u.tokens_gone.contains(t));
                 self.marks.retain(|m, _| !u.marks_gone.contains(m));
                 if let Some(combat) = u.combat {
@@ -1550,14 +1811,20 @@ mod tests {
             }
         }
 
-        fn names(&self) -> Vec<Option<&str>> {
+        pub(super) fn names(&self) -> Vec<Option<&str>> {
             let mut names: Vec<_> = self.tokens.values().map(|t| t.name.as_deref()).collect();
             names.sort();
             names
         }
     }
 
-    fn own(t: &mut Table, scene: SceneId, player: PlayerId, name: &str, at: Pt) -> TokenId {
+    pub(super) fn own(
+        t: &mut Table,
+        scene: SceneId,
+        player: PlayerId,
+        name: &str,
+        at: Pt,
+    ) -> TokenId {
         let id = t.add_tokens(scene, &[seed(name, 1)], at, false).unwrap()[0];
         let mut token = t.find_token(id).unwrap().clone();
         (token.owner, token.monster) = (Some(player), None);
@@ -1565,7 +1832,7 @@ mod tests {
         id
     }
 
-    fn map() -> Vec<u8> {
+    pub(super) fn map() -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());
         RgbImage::from_fn(1200, 600, |x, _| {
             image::Rgb(if x < 600 { [255, 0, 0] } else { [0, 0, 255] })
@@ -1808,7 +2075,11 @@ mod tests {
     fn undo_and_redo_restore_the_board_and_the_sheet() {
         let (mut t, _rx, _dir) = table();
         let scene = t.new_scene("Covil").unwrap();
-        let template = t.catalog.newest()[0].reference();
+        let template = t
+            .catalog
+            .latest(crate::sheet::catalog::FIRST_SYSTEM)
+            .unwrap()
+            .reference();
         let new = Action::NewSheet {
             template,
             name: "Lia".into(),
@@ -1879,5 +2150,179 @@ mod tests {
         let images: Vec<_> = t.boards.images().collect();
         assert!(images.iter().all(|i| t.image(*i).unwrap().is_some()));
         drop(dir);
+    }
+
+    #[test]
+    fn a_lost_map_and_a_deleted_scene_come_back() {
+        let (mut t, _rx, _dir) = table();
+        let mut ana = join(&mut t, ANA, "Ana");
+        let scene = t.new_scene("Covil").unwrap();
+        t.set_map(scene, Some(&map())).unwrap();
+        let hero = own(&mut t, scene, ANA, "Lia", Pt::new(1100, 500));
+        let mut s = t.boards.scenes[&scene].clone();
+        (s.fogged, s.vision) = (true, true);
+        t.edit_scene(s).unwrap();
+        t.fill_fog(scene, true).unwrap();
+        t.join_combat(scene, &[hero]).unwrap();
+        t.activate(Some(scene)).unwrap();
+        let wall = [Pt::new(600, 0), Pt::new(600, 600)];
+        let kind = crate::light::WallKind::Wall;
+        t.add_walls(scene, &wall, kind, false).unwrap();
+        let before = t.view(PersonId::Gm);
+        let seen = t.view(PersonId::Player(ANA));
+
+        t.set_map(scene, None).unwrap();
+        assert!(before != t.view(PersonId::Gm));
+        t.undo().unwrap();
+        assert!(before == t.view(PersonId::Gm), "o mapa voltou como era");
+        t.redo().unwrap();
+        assert_eq!(t.boards.scenes[&scene].map, None);
+        t.undo().unwrap();
+
+        t.delete_scene(scene).unwrap();
+        assert!(t.view(PersonId::Gm) == View::default());
+        let mut sees = Copy::default();
+        sees.take(drain(&mut ana));
+        assert!(sees.scene.is_none());
+        t.undo().unwrap();
+        assert!(before == t.view(PersonId::Gm), "a cena voltou inteira");
+        assert!(seen == t.view(PersonId::Player(ANA)));
+        // E está mesmo no arquivo.
+        let path = t.path().to_owned();
+        drop(t);
+        let (events, _rx) = Events::new(Arc::new(|| {}));
+        let store = Store::open(&path).unwrap();
+        let t = Table::new(store, events, Arc::new(Catalog::built_in())).unwrap();
+        assert!(before == t.view(PersonId::Gm));
+        assert!(
+            seen == t.view(PersonId::Player(ANA)),
+            "e o que ela explorou"
+        );
+    }
+
+    #[test]
+    fn a_new_grid_fits_the_tokens_again_in_one_step() {
+        let (mut t, _rx, _dir) = table();
+        let scene = t.new_scene("Covil").unwrap();
+        let ids = t
+            .add_tokens(scene, &[seed("Goblin", 9)], Pt::new(1000, 1000), false)
+            .unwrap();
+        let places =
+            |t: &Table| -> Vec<Pt> { ids.iter().map(|i| t.find_token(*i).unwrap().at).collect() };
+        let before = places(&t);
+        let mut s = t.boards.scenes[&scene].clone();
+        s.grid.cell = 11000;
+        let grid = s.grid;
+        t.edit_scene(s).unwrap();
+        let after = places(&t);
+        for (i, at) in after.iter().enumerate() {
+            assert_eq!(grid.snap(*at, Size::Medium), *at, "no meio da casa");
+            assert!(!after[i + 1..].contains(at), "sem empilhar");
+        }
+        t.undo().unwrap();
+        assert_eq!(places(&t), before);
+        assert_eq!(t.boards.scenes[&scene].grid.cell, 7000);
+    }
+
+    #[test]
+    fn a_whole_fight_in_the_second_system() {
+        let (mut t, _rx, _dir) = table();
+        let ana = join(&mut t, ANA, "Ana");
+        let scene = t.new_scene("Covil").unwrap();
+        t.set_system("lume").unwrap();
+        assert!(t.set_system("nada").is_err());
+        let rules = t.rules();
+        assert!(rules.low_first && rules.each_round);
+        assert!(!rules.conditions.iter().any(|c| c == "Enfeitiçado"));
+        let new = Action::NewSheet {
+            template: t.catalog.latest("lume").unwrap().reference(),
+            name: "Íris".into(),
+            owner: Some(ANA),
+        };
+        t.act(PersonId::Gm, new).unwrap();
+        let sheet = *t.sheets.keys().next().unwrap();
+        for (field, value) in [("agilidade", 4), ("corpo", 3), ("folego", 17)] {
+            let change = Change::Field {
+                field: field.into(),
+                value: Value::Number(value),
+            };
+            let edit = Action::EditSheet { sheet, change };
+            t.act_from(ANA, ana.conn, edit).unwrap();
+        }
+        let hero = t.add_sheet_token(scene, sheet, Pt::new(100, 100)).unwrap();
+        let wolves = t
+            .add_tokens(scene, &[seed("Lobo", 2)], Pt::new(900, 900), false)
+            .unwrap();
+        t.activate(Some(scene)).unwrap();
+        let life = |t: &Table| t.life_of(t.find_token(hero).unwrap()).unwrap();
+        assert_eq!(
+            (life(&t).now, life(&t).max),
+            (17, 17),
+            "8 + 3 por ponto de Corpo"
+        );
+        t.join_combat(scene, &[wolves[0], hero, wolves[1]]).unwrap();
+        assert_eq!(t.modifier(t.find_token(hero).unwrap()), 4);
+        t.roll_initiative(true, false).unwrap();
+        t.act_from(ANA, ana.conn, Action::RollInitiative(hero))
+            .unwrap();
+        let rolls = t.store.visible(PersonId::Gm, 0, 99).unwrap();
+        let exprs = rolls.iter().filter_map(|e| match &e.body {
+            Body::Roll(roll) => Some((roll.expr.clone(), roll.label.clone().unwrap())),
+            _ => None,
+        });
+        let exprs: Vec<_> = exprs.collect();
+        assert!(
+            exprs.contains(&("1d10-4".into(), "Íris: Prontidão".into())),
+            "{exprs:?}"
+        );
+        assert!(
+            exprs.iter().all(|(e, _)| e.starts_with("1d10")),
+            "nada de d20"
+        );
+
+        t.set_initiative(hero, Some(-2)).unwrap();
+        t.set_initiative(wolves[0], Some(5)).unwrap();
+        t.set_initiative(wolves[1], Some(3)).unwrap();
+        let order = |t: &Table| -> Vec<TokenId> {
+            let c = t.boards.combat.as_ref().unwrap();
+            c.fighters.iter().map(|f| f.token).collect()
+        };
+        assert_eq!(
+            order(&t),
+            [hero, wolves[1], wolves[0]],
+            "o menor age primeiro"
+        );
+        for _ in 0..3 {
+            t.next_turn().unwrap();
+        }
+        let combat = |t: &Table| t.view(PersonId::Player(ANA)).combat.unwrap();
+        assert_eq!(
+            (combat(&t).turn, combat(&t).waiting),
+            (Some(wolves[0]), false)
+        );
+        t.next_turn().unwrap();
+        // Rodada nova: os lobos já rolaram; falta ela.
+        let now = combat(&t);
+        assert_eq!((now.round, now.turn, now.waiting), (2, None, true));
+        assert_eq!(now.label, "Prontidão");
+        let c = t.boards.combat.clone().unwrap();
+        for f in &c.fighters {
+            assert_eq!(f.initiative.is_none(), f.token == hero);
+        }
+        t.act_from(ANA, ana.conn, Action::RollInitiative(hero))
+            .unwrap();
+        t.next_turn().unwrap();
+        assert!(combat(&t).turn.is_some());
+        t.undo().unwrap();
+        assert!(combat(&t).waiting);
+        // O dano passa antes pelo Amparo.
+        let change = Change::Field {
+            field: "amparo".into(),
+            value: Value::Number(3),
+        };
+        t.act(PersonId::Gm, Action::EditSheet { sheet, change })
+            .unwrap();
+        t.hurt(&[(hero, 5)]).unwrap();
+        assert_eq!((life(&t).now, life(&t).temp), (15, 0));
     }
 }

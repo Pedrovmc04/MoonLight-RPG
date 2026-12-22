@@ -509,6 +509,12 @@ fn show_entry(
                                 ui.add(Label::new(RichText::new(text).italics()).wrap());
                             }
                             Body::Roll(roll) => show_roll(ui, t, roll),
+                            Body::Drawn { title, lines } => {
+                                ui.add(Label::new(bold(title)).wrap());
+                                for line in lines {
+                                    ui.add(Label::new(line).wrap());
+                                }
+                            }
                         }
                     });
                 }

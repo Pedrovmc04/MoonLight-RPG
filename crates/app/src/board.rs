@@ -8,10 +8,11 @@ use std::{
 
 use eframe::egui::{
     self, Color32, Context as Egui, CursorIcon, Key, KeyboardShortcut, Modifiers, PointerButton,
-    Pos2, Rect, Response, Sense, Stroke, TextureHandle, Ui, WidgetInfo, pos2, vec2,
+    Pos2, Rect, Response, Sense, Stroke, TextureHandle, TextureOptions, Ui, WidgetInfo, pos2, vec2,
 };
 use moonlight_core::{
     docs::ImageId,
+    light::{Light, LightId, Sheet as LightSheet, Wall, WallId, WallKind},
     model::{Action, Person},
     net::HostSession,
     scene::{
@@ -27,8 +28,9 @@ use crate::{
     board_ui::{Forms, Paint, SIDE_PANEL},
     design::{Tokens, space},
     dock::Tab,
+    icons::Icon,
     images::{Images, State},
-    map::{Camera, Lens, MapTiles, TokenLook, fog_texture, point, rgb, whole},
+    map::{Camera, Lens, MapTiles, TokenLook, point, rgb, shade, whole},
     sheets::Sheets,
 };
 
@@ -84,6 +86,9 @@ pub enum Tool {
     Text,
     Ping,
     Fog(Brush),
+    /// Paredes, janelas e portas. Sem tipo, só escolhe as que já existem.
+    Wall(Option<WallKind>),
+    Light,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +115,7 @@ enum Drag {
         to: Pt,
     },
     Stroke(Vec<Pt>),
+    Light(LightId, Pt),
 }
 
 /// O que estava sob o ponteiro quando o menu abriu.
@@ -118,13 +124,24 @@ pub struct Spot {
     pub at: Pt,
     pub token: Option<TokenId>,
     pub mark: Option<MarkId>,
+    pub wall: Option<WallId>,
 }
 
 #[derive(Default)]
 pub struct Board {
     pub scene: Option<SceneView>,
     fog: Option<Fog>,
-    fog_picture: Option<TextureHandle>,
+    /// O que se vê agora. Só existe na cena com visão.
+    light: Option<LightSheet>,
+    shade: Option<TextureHandle>,
+    /// A névoa ou a luz mudou desde a última textura.
+    stale_shade: bool,
+    pub walls: BTreeMap<WallId, Wall>,
+    pub lights: BTreeMap<LightId, Light>,
+    pub wall: Option<WallId>,
+    pub light_chosen: Option<LightId>,
+    /// Token por cujos olhos o mestre está vendo.
+    pub peeking: Option<TokenId>,
     pub tokens: BTreeMap<TokenId, TokenView>,
     pub marks: BTreeMap<MarkId, MarkView>,
     pub combat: Option<CombatView>,
@@ -170,6 +187,9 @@ impl Board {
                 self.camera = id(&scene).and_then(|s| self.cameras.get(&s).copied());
                 self.tokens.clear();
                 self.marks.clear();
+                self.walls.clear();
+                self.lights.clear();
+                (self.wall, self.light_chosen, self.peeking) = (None, None, None);
                 self.selected.clear();
                 self.gliding.clear();
                 self.sent.clear();
@@ -187,7 +207,10 @@ impl Board {
             self.fog = scene
                 .as_ref()
                 .and_then(|s| Fog::from_runs(s.width, s.height, s.fog.as_ref()?));
-            self.fog_picture = None;
+            self.light = scene
+                .as_ref()
+                .and_then(|s| LightSheet::from_runs((s.width, s.height), s.light.as_ref()?));
+            self.stale_shade = true;
             self.scene = scene;
         }
         let now = Instant::now();
@@ -209,6 +232,18 @@ impl Board {
         for id in update.marks_gone {
             self.marks.remove(&id);
             self.mark = self.mark.filter(|m| *m != id);
+        }
+        self.walls
+            .extend(update.walls.into_iter().map(|w| (w.id, w)));
+        for id in update.walls_gone {
+            self.walls.remove(&id);
+            self.wall = self.wall.filter(|w| *w != id);
+        }
+        self.lights
+            .extend(update.lights.into_iter().map(|l| (l.id, l)));
+        for id in update.lights_gone {
+            self.lights.remove(&id);
+            self.light_chosen = self.light_chosen.filter(|l| *l != id);
         }
         let before = self.combat.as_ref().and_then(|c| c.turn);
         self.combat = update.combat.unwrap_or_else(|| self.combat.take());
@@ -284,6 +319,7 @@ impl Board {
         self.path.clear();
         self.drag = None;
         self.mark = None;
+        (self.wall, self.light_chosen) = (None, None);
     }
 
     /// Tokens dentro da área desenhada.
@@ -341,6 +377,39 @@ impl Board {
             area => area.covers(&grid, whole(at)),
         };
         self.marks.values().rev().find(near).map(|m| m.id)
+    }
+
+    fn wall_under(&self, at: Pos2, slack: f32) -> Option<WallId> {
+        let walls = self.walls.values().map(|w| (w, wall_distance(w, at)));
+        let near = walls.filter(|(_, d)| *d <= slack);
+        near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(w, _)| w.id)
+    }
+
+    fn door_under(&self, at: Pos2, slack: f32) -> Option<WallId> {
+        let id = self.wall_under(at, slack)?;
+        (self.walls[&id].kind == WallKind::Door).then_some(id)
+    }
+
+    fn light_under(&self, at: Pos2, slack: f32) -> Option<LightId> {
+        let near = |l: &&Light| point(l.at).distance(at) <= slack * 2.0;
+        self.lights.values().rev().find(near).map(|l| l.id)
+    }
+
+    /// Onde uma parede começa ou termina: em outra ponta, na grade ou, com Alt, ali mesmo.
+    fn corner(&self, ui: &Ui, grid: &Grid, at: Pos2, slack: f32) -> Pt {
+        let ends = self.walls.values().flat_map(|w| [w.a, w.b]);
+        let ends = ends.chain(self.path.first().copied());
+        let near = ends
+            .map(|p| (p, point(p).distance(at)))
+            .filter(|(_, d)| *d <= slack * 1.6)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        match (near, grid.kind) {
+            (Some((p, _)), _) => p,
+            (None, GridKind::Square) if !ui.input(|i| i.modifiers.alt) => {
+                half_snap(grid, whole(at))
+            }
+            _ => whole(at),
+        }
     }
 
     #[cfg(test)]
@@ -474,7 +543,10 @@ impl Board {
             );
         });
         let pressed = |key| ctx.input(|i| i.key_pressed(key));
-        if pressed(Key::Escape) {
+        if pressed(Key::Escape) && matches!(self.tool, Tool::Wall(_)) && !self.path.is_empty() {
+            // Só termina a parede; a ferramenta continua.
+            self.path.clear();
+        } else if pressed(Key::Escape) {
             if self.tool == Tool::Select {
                 self.selected.clear();
             }
@@ -483,6 +555,10 @@ impl Board {
         if pressed(Key::Delete) {
             if let Some(mark) = self.mark.take() {
                 out.push(Ask::Act(Action::RemoveMark(mark)));
+            } else if let Some(wall) = self.wall.take() {
+                cx.gm(out, |t| t.delete_walls(&[wall]));
+            } else if let Some(light) = self.light_chosen.take() {
+                cx.gm(out, |t| t.delete_light(light));
             } else if cx.host.is_some() && !self.selected.is_empty() {
                 self.forms.removing = self.selected.iter().copied().collect();
             }
@@ -578,8 +654,9 @@ impl Board {
                 at: whole(at),
                 token: self.token_under(at),
                 mark: self.mark_under(at, slack),
+                wall: self.wall_under(at, slack * 1.5),
             };
-            if self.tool == Tool::Ruler || matches!(self.tool, Tool::Fog(_)) {
+            if self.tool == Tool::Ruler || matches!(self.tool, Tool::Fog(_) | Tool::Wall(_)) {
                 self.path.clear();
             }
         }
@@ -622,6 +699,18 @@ impl Board {
                     }
                     Drag::Stroke(Vec::new())
                 }
+                Tool::Wall(Some(_)) => {
+                    self.path.clear();
+                    let from = self.corner(ui, &grid, origin, slack);
+                    Drag::Area { from, to: from }
+                }
+                Tool::Light => match self.light_under(origin, slack) {
+                    Some(id) => {
+                        self.light_chosen = Some(id);
+                        Drag::Light(id, whole(at))
+                    }
+                    None => Drag::Pan,
+                },
                 _ => Drag::Pan,
             });
         }
@@ -633,11 +722,14 @@ impl Board {
             whole(point(from) + way.normalized() * cells * side)
         };
         if response.dragged_by(main) || response.drag_stopped_by(main) {
+            let corner = matches!(self.tool, Tool::Wall(_)).then(|| self.corner(ui, &grid, at, slack));
             match &mut self.drag {
                 Some(Drag::Tokens { to, .. } | Drag::Box { to, .. }) => *to = at,
                 Some(Drag::Area { from, to }) => {
                     *to = if matches!(self.tool, Tool::Area(_)) {
                         whole_cells(*from, at)
+                    } else if let Some(corner) = corner {
+                        corner
                     } else {
                         whole(at)
                     };
@@ -650,6 +742,7 @@ impl Board {
                         points.push(whole(at));
                     }
                 }
+                Some(Drag::Light(_, to)) => *to = whole(at),
                 _ => {}
             }
         }
@@ -675,6 +768,10 @@ impl Board {
                     }
                 }
                 None => {
+                    if let Some(door) = self.door_under(at, slack * 1.7) {
+                        out.push(Ask::Act(Action::UseDoor(door)));
+                        return;
+                    }
                     if !shift {
                         self.selected.clear();
                     }
@@ -705,6 +802,42 @@ impl Board {
                     self.path.push(whole(at));
                 }
             }
+            Tool::Wall(None) => self.wall = self.wall_under(at, slack * 1.5),
+            Tool::Wall(Some(kind)) => {
+                let at = self.corner(ui, &grid, at, slack);
+                match self.path.last().copied() {
+                    // Clicar de novo na última ponta termina.
+                    Some(last) if last == at => self.path.clear(),
+                    Some(last) => {
+                        let secret = self.paint.secret_door;
+                        let id = scene.id;
+                        cx.gm(out, |t| t.add_walls(id, &[last, at], kind, secret));
+                        // Porta e janela são um trecho só; parede continua.
+                        self.path = match kind {
+                            WallKind::Wall => vec![at],
+                            _ => Vec::new(),
+                        };
+                    }
+                    None => self.path.push(at),
+                }
+            }
+            Tool::Light => match self.light_under(at, slack) {
+                Some(id) => self.light_chosen = Some(id),
+                None => {
+                    let light = Light {
+                        id: LightId::random(),
+                        scene: scene.id,
+                        at: whole(at),
+                        glow: self.paint.glow,
+                        color: [0xFF, 0xD6, 0x6E],
+                        on: true,
+                    };
+                    let id = light.id;
+                    if cx.gm(out, |t| t.put_light(light)).is_some() {
+                        self.light_chosen = Some(id);
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -770,6 +903,23 @@ impl Board {
                 let radius = self.brush_radius(scene).round() as u32;
                 self.cover(scene, &FogShape::Brush { points, radius }, cx, out);
             }
+            (Drag::Area { from, to }, Tool::Wall(Some(kind))) if from != to => {
+                let id = scene.id;
+                let (a, b) = (Pt::new(to.x, from.y), Pt::new(from.x, to.y));
+                let straight = from.x == to.x || from.y == to.y || kind != WallKind::Wall;
+                let path = if straight {
+                    vec![from, to]
+                } else {
+                    vec![from, a, to, b, from]
+                };
+                let secret = self.paint.secret_door;
+                cx.gm(out, |t| t.add_walls(id, &path, kind, secret));
+            }
+            (Drag::Light(id, to), _) => {
+                if let Some(light) = self.lights.get(&id).cloned() {
+                    cx.gm(out, |t| t.put_light(Light { at: to, ..light }));
+                }
+            }
             (Drag::Stroke(points), Tool::Draw) if points.len() >= 2 => {
                 self.add_mark(Shape::Free(points), out);
             }
@@ -821,13 +971,29 @@ impl Board {
         let t = lens.t;
         lens.map(scene, &self.tiles);
         lens.grid(scene);
-        if let Some(fog) = &self.fog {
-            let picture = self
-                .fog_picture
-                .get_or_insert_with(|| fog_texture(ctx, fog));
-            // O mestre continua vendo o que está coberto.
-            lens.fog(scene, fog, picture.id(), if gm { 165 } else { 255 });
+        if self.fog.is_some() || self.light.is_some() {
+            if std::mem::take(&mut self.stale_shade) || self.shade.is_none() {
+                let size = (scene.width, scene.height);
+                let picture = shade(size, self.fog.as_ref(), self.light.as_ref());
+                match &mut self.shade {
+                    Some(texture) => texture.set(picture, TextureOptions::LINEAR),
+                    None => {
+                        self.shade =
+                            Some(ctx.load_texture("sombra", picture, TextureOptions::LINEAR));
+                    }
+                }
+            }
+            if let Some(texture) = &self.shade {
+                // O mestre continua vendo o que está coberto.
+                let opacity = match (gm, self.light.is_some()) {
+                    (false, _) => 255,
+                    (true, false) => 165,
+                    (true, true) => 235,
+                };
+                lens.shade(scene, texture.id(), opacity);
+            }
         }
+        self.draw_walls(lens, scene, pointer, gm);
         for mark in self.marks.values() {
             let chosen = self.mark == Some(mark.id);
             lens.drawn(
@@ -891,7 +1057,7 @@ impl Board {
                 lens.name(token, self.shown_at(token, now), side);
             }
         }
-        self.draw_work(lens, scene, pointer);
+        self.draw_work(ui, lens, scene, pointer);
         self.pings.retain(|(_, _, since)| now - *since < PING_TIME);
         for (at, name, since) in &self.pings {
             let part = (now - *since).as_secs_f32() / PING_TIME.as_secs_f32();
@@ -917,6 +1083,41 @@ impl Board {
         }
     }
 
+    fn draw_walls(&self, lens: &Lens, scene: &SceneView, pointer: Option<Pos2>, gm: bool) {
+        let building = gm && matches!(self.tool, Tool::Wall(_) | Tool::Light);
+        if building {
+            for wall in self.walls.values() {
+                lens.wall(wall, self.wall == Some(wall.id));
+            }
+        }
+        let slack = 7.0 / lens.camera.zoom;
+        let hot = pointer
+            .filter(|_| self.tool == Tool::Select && self.drag.is_none())
+            .and_then(|p| self.door_under(p, slack * 1.7));
+        for door in self.walls.values().filter(|w| w.kind == WallKind::Door) {
+            let icon = if door.secret && !door.open {
+                Some(Icon::Secret)
+            } else {
+                door.locked.then_some(Icon::Lock)
+            };
+            lens.door(door, icon, hot == Some(door.id));
+        }
+        if hot.is_some() {
+            lens.painter.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if building {
+            for light in self.lights.values() {
+                let mut shown = light.clone();
+                if let Some(Drag::Light(id, to)) = &self.drag
+                    && *id == light.id
+                {
+                    shown.at = *to;
+                }
+                lens.lamp(&scene.grid, &shown, self.light_chosen == Some(light.id));
+            }
+        }
+    }
+
     fn measure_area(&self, lens: &Lens, scene: &SceneView, shape: &Shape, from: Pt, to: Pt) {
         let cells = from.distance(to) / scene.grid.side();
         let size = scene.scale.show(cells.round().max(1.0));
@@ -929,7 +1130,7 @@ impl Board {
     }
 
     /// O que está sendo feito agora: medida, área, traço ou névoa.
-    fn draw_work(&self, lens: &Lens, scene: &SceneView, pointer: Option<Pos2>) {
+    fn draw_work(&self, ui: &Ui, lens: &Lens, scene: &SceneView, pointer: Option<Pos2>) {
         let ink = rgb(self.paint.color);
         let t = lens.t;
         let edge = Stroke::new(2.5, t.accent_text);
@@ -966,6 +1167,15 @@ impl Board {
                 let fill = t.accent_text.gamma_multiply(0.2);
                 lens.painter
                     .circle(lens.at(point(*from)), radius, fill, edge);
+            }
+            (Some(Drag::Area { from, to }), Tool::Wall(Some(kind))) => {
+                let rect = Rect::from_two_pos(lens.at(point(*from)), lens.at(point(*to)));
+                if kind == WallKind::Wall {
+                    let stroke = egui::StrokeKind::Middle;
+                    lens.painter.rect_stroke(rect, 0.0, edge, stroke);
+                } else {
+                    line(vec![lens.at(point(*from)), lens.at(point(*to))]);
+                }
             }
             (Some(Drag::Stroke(points)), Tool::Draw) => {
                 lens.drawn(&scene.grid, &Shape::Free(points.clone()), ink, false, false);
@@ -1014,6 +1224,16 @@ impl Board {
                 line(points);
                 lens.painter.circle(first, 6.0, t.raised, edge);
             }
+            Tool::Wall(Some(_)) if self.drag.is_none() => {
+                if let Some(at) = pointer {
+                    let end = self.corner(ui, &scene.grid, at, 7.0 / lens.camera.zoom);
+                    let end = lens.at(point(end));
+                    if let Some(from) = self.path.last() {
+                        line(vec![lens.at(point(*from)), end]);
+                    }
+                    lens.painter.circle(end, 5.0, t.raised, edge);
+                }
+            }
             Tool::Fog(Brush::Round) => {
                 if let Some(at) = pointer {
                     let radius = self.brush_radius(scene) * lens.camera.zoom;
@@ -1036,6 +1256,10 @@ fn half_snap(grid: &Grid, at: Pt) -> Pt {
         GridKind::Square => Pt::new(near(at.x, grid.dx), near(at.y, grid.dy)),
         _ => grid.center(grid.cell_of(at)),
     }
+}
+
+fn wall_distance(wall: &Wall, at: Pos2) -> f32 {
+    to_segment(at, point(wall.a), point(wall.b))
 }
 
 fn to_segment(at: Pos2, a: Pos2, b: Pos2) -> f32 {

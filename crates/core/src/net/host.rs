@@ -12,7 +12,7 @@ use tokio::{
     runtime::Handle,
     sync::{Notify, Semaphore, oneshot},
     task::{JoinHandle, JoinSet},
-    time::{interval, timeout},
+    time::{MissedTickBehavior, interval, timeout},
 };
 
 use super::{HANDSHAKE_TIMEOUT, NetMode, Streams, bind, finish};
@@ -25,13 +25,15 @@ use crate::{
         VERSION, WireError, read_greeting, read_msg, write_greeting, write_msg,
     },
     sheet::catalog::Catalog,
-    store::{Store, StoreError},
+    sound::SoundId,
+    store::{Store, StoreError, now_ms},
     table::{Admission, Event, Events, Status, Table},
 };
 
 const MAX_CONNECTIONS: usize = 64;
 /// Pedidos de imagem esperando, por jogador.
 const MAX_IMAGE_QUEUE: usize = 256;
+const MAX_SOUND_QUEUE: usize = 32;
 /// Intervalo entre avisos de versão diferente, para ninguém encher a tela do mestre.
 const VERSION_NOTICE: Duration = Duration::from_secs(30);
 
@@ -53,6 +55,8 @@ pub struct HostSession {
     rt: Handle,
     refresh_invite: Arc<Notify>,
     online: Option<Online>,
+    /// Troca as músicas na hora, mesmo com a janela minimizada.
+    metronome: JoinHandle<()>,
 }
 
 impl HostSession {
@@ -84,8 +88,20 @@ impl HostSession {
         let (events, rx) = Events::new(wake);
         let table = Table::new(store, events.clone(), catalog)?;
         events.send(Event::Status(Status::Local));
+        let table = Arc::new(Mutex::new(table));
+        let weak = Arc::downgrade(&table);
+        let metronome = rt.spawn(async move {
+            let mut tick = interval(Duration::from_millis(200));
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(table) = weak.upgrade() else { break };
+                lock(&table).tick(now_ms());
+            }
+        });
         let session = Self {
-            table: Arc::new(Mutex::new(table)),
+            table,
+            metronome,
             events,
             rt,
             refresh_invite: Arc::default(),
@@ -146,6 +162,7 @@ impl HostSession {
 
 impl Drop for HostSession {
     fn drop(&mut self) {
+        self.metronome.abort();
         // As tarefas de rede guardam a mesa; é preciso soltá-las para liberar o arquivo.
         if let Some(task) = self.go_offline()
             && Handle::try_current().is_err()
@@ -306,6 +323,7 @@ async fn seated(
         mut outbox,
         tiles,
     } = admission;
+    let (songs, mut sounds) = tokio::sync::mpsc::channel::<SoundId>(MAX_SOUND_QUEUE);
     let (wanted, mut images) = tokio::sync::mpsc::channel::<ImageId>(MAX_IMAGE_QUEUE);
     // Um pedaço por vez: enquanto ele não sai, o próximo nem é lido.
     let (parts, mut next_part) = tokio::sync::mpsc::channel::<HostMsg>(1);
@@ -318,6 +336,19 @@ async fn seated(
                 PlayerMsg::Act { id, action } => (id, action),
                 PlayerMsg::GetImage(image) => {
                     if wanted.try_send(image).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                PlayerMsg::GetSound(sound) => {
+                    if songs.try_send(sound).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                PlayerMsg::Clock(echo) => {
+                    let now = now_ms();
+                    if replies.send(HostMsg::Clock { echo, now }).await.is_err() {
                         break;
                     }
                     continue;
@@ -348,6 +379,14 @@ async fn seated(
             }
         }
         // Sem mais pedidos, só a leitura e a escrita decidem quando acabar.
+        std::future::pending::<()>().await;
+    };
+    let jukebox = async {
+        while let Some(sound) = sounds.recv().await {
+            if !send_sound(sound, id, number, table, &parts).await {
+                break;
+            }
+        }
         std::future::pending::<()>().await;
     };
     // O mapa vai um pedaço por vez, sem travar a mesa enquanto comprime.
@@ -404,6 +443,7 @@ async fn seated(
     tokio::select! {
         _ = reader => {}
         _ = gallery => {}
+        _ = jukebox => {}
         _ = cartographer => {}
         _ = writer => {}
         _ = conn.closed() => {}
@@ -442,6 +482,38 @@ async fn send_image(
         }
     }
     true
+}
+
+/// Como [`send_image`]: se a música muda no meio, o resto não vai.
+async fn send_sound(
+    sound: SoundId,
+    player: PlayerId,
+    conn: u64,
+    table: &SharedTable,
+    parts: &tokio::sync::mpsc::Sender<HostMsg>,
+) -> bool {
+    let allowed = || lock(table).may_hear(player, conn, sound);
+    let bytes = if allowed() {
+        lock(table).sound_bytes(sound).ok().flatten()
+    } else {
+        None
+    };
+    let bytes = bytes.unwrap_or_default();
+    let total = bytes.len() as u32;
+    for part in bytes.chunks(IMAGE_PART) {
+        if !allowed() {
+            return parts.send(HostMsg::SoundMissing(sound)).await.is_ok();
+        }
+        let message = HostMsg::SoundPart {
+            id: sound,
+            total,
+            bytes: part.to_vec(),
+        };
+        if parts.send(message).await.is_err() {
+            return false;
+        }
+    }
+    total > 0 || parts.send(HostMsg::SoundMissing(sound)).await.is_ok()
 }
 
 /// Até 20 ações seguidas, recuperando 10 por segundo.

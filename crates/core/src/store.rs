@@ -15,6 +15,7 @@ use crate::{
     docs::{self, Access, Doc, DocId, ImageId},
     invite::Token,
     library::{MAX_CHANGES, Proposed},
+    light::{self, Light, LightId, Wall, WallId},
     model::{
         Audience, Body, ChatEntry, MAX_NAME_CHARS, MAX_ROOM_NAME_CHARS, MAX_TEXT_CHARS, PersonId,
         PlayerId, clean_name,
@@ -24,11 +25,12 @@ use crate::{
         Token as MapToken, TokenId,
     },
     sheet::{Sheet, SheetId, template::Template},
+    sound::{Sound, SoundId},
 };
 
 pub const EXTENSION: &str = "mlroom";
 const APPLICATION_ID: i32 = 0x4D4C_5250; // "MLRP"
-const SCHEMA: i32 = 3;
+const SCHEMA: i32 = 4;
 /// Cópias feitas antes de mudar o formato de uma sala.
 pub const COPIES_DIR: &str = "copias";
 /// Arquivo exportado: uma sala inteira, com tudo dentro.
@@ -111,6 +113,38 @@ const SCHEMA_3: &str = "
         body TEXT NOT NULL
     ) STRICT;
     CREATE TABLE encounters (id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT;";
+
+/// O que a quarta versão acrescenta: paredes, luzes, o que cada jogador explorou, sons e as
+/// peças da mesa (tabelas, macros, baralhos e listas de música). O sistema da mesa e a
+/// música que toca ficam em `meta`.
+const SCHEMA_4: &str = "
+    CREATE TABLE walls (
+        id INTEGER PRIMARY KEY,
+        scene INTEGER NOT NULL,
+        body TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE lights (
+        id INTEGER PRIMARY KEY,
+        scene INTEGER NOT NULL,
+        body TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE explored (
+        scene INTEGER NOT NULL,
+        player BLOB NOT NULL CHECK (length(player) = 32),
+        mask BLOB NOT NULL,
+        PRIMARY KEY (scene, player)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE pieces (
+        kind TEXT NOT NULL,
+        id INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (kind, id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE sounds (
+        id INTEGER PRIMARY KEY,
+        body TEXT NOT NULL,
+        bytes BLOB NOT NULL
+    ) STRICT;";
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -290,6 +324,7 @@ impl Store {
         tx.execute_batch(SCHEMA_1)?;
         tx.execute_batch(SCHEMA_2)?;
         tx.execute_batch(SCHEMA_3)?;
+        tx.execute_batch(SCHEMA_4)?;
         let put = "INSERT INTO meta (key, value) VALUES (?1, ?2)";
         tx.execute(put, params!["name", name])?;
         tx.execute(put, params!["key", rand::random::<[u8; 32]>()])?;
@@ -340,7 +375,10 @@ impl Store {
         if schema < 2 {
             tx.execute_batch(SCHEMA_2)?;
         }
-        tx.execute_batch(SCHEMA_3)?;
+        if schema < 3 {
+            tx.execute_batch(SCHEMA_3)?;
+        }
+        tx.execute_batch(SCHEMA_4)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         Ok(())
@@ -417,6 +455,72 @@ impl Store {
 
     pub fn renew_token(&self) -> Result<()> {
         self.set_meta("token", rand::random::<Token>())
+    }
+
+    pub fn system(&self) -> Result<Option<String>> {
+        meta(&self.db, "system")
+    }
+
+    pub fn set_system(&self, id: &str) -> Result<()> {
+        self.set_meta("system", id)
+    }
+
+    pub fn pieces<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+        let mut query = self
+            .db
+            .prepare("SELECT body FROM pieces WHERE kind = ?1 ORDER BY id")?;
+        let rows = query.query_map([kind], |r| from_json(r, 0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn put_piece(&self, kind: &str, id: u64, piece: &impl serde::Serialize) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO pieces (kind, id, body) VALUES (?1, ?2, ?3)",
+            params![kind, id as i64, json(piece)],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_piece(&self, kind: &str, id: u64) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM pieces WHERE kind = ?1 AND id = ?2",
+            params![kind, id as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn sounds(&self) -> Result<Vec<Sound>> {
+        let mut query = self.db.prepare("SELECT body FROM sounds ORDER BY id")?;
+        let rows = query.query_map([], |r| from_json(r, 0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn sound_bytes(&self, id: SoundId) -> Result<Option<Vec<u8>>> {
+        let sql = "SELECT bytes FROM sounds WHERE id = ?1";
+        let bytes = self.db.query_row(sql, [id.0 as i64], |r| r.get(0));
+        Ok(bytes.optional()?)
+    }
+
+    pub fn put_sound(&self, sound: &Sound, bytes: &[u8]) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO sounds (id, body, bytes) VALUES (?1, ?2, ?3)",
+            params![sound.id.0 as i64, json(sound), bytes],
+        )?;
+        Ok(())
+    }
+
+    pub fn edit_sound(&self, sound: &Sound) -> Result<()> {
+        self.db.execute(
+            "UPDATE sounds SET body = ?2 WHERE id = ?1",
+            params![sound.id.0 as i64, json(sound)],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_sound(&self, id: SoundId) -> Result<()> {
+        self.db
+            .execute("DELETE FROM sounds WHERE id = ?1", [id.0 as i64])?;
+        Ok(())
     }
 
     pub fn append(&self, entry: &ChatEntry) -> Result<()> {
@@ -742,6 +846,13 @@ pub enum BoardRow<'a> {
     Active(Option<SceneId>),
     Combat(Option<&'a Combat>),
     LifeRule(LifeRule),
+    Wall(&'a Wall),
+    NoWall(WallId),
+    Light(&'a Light),
+    NoLight(LightId),
+    Explored(SceneId, PlayerId, &'a Fog),
+    /// Esquece o que todos exploraram nela.
+    NoExplored(SceneId),
 }
 
 /// O tabuleiro como está no arquivo.
@@ -755,6 +866,9 @@ pub struct SavedBoard {
     pub active: Option<SceneId>,
     pub combat: Option<Combat>,
     pub life_rule: LifeRule,
+    pub walls: Vec<Wall>,
+    pub lights: Vec<Light>,
+    pub explored: Vec<(SceneId, PlayerId, Vec<u32>)>,
 }
 
 fn json(value: &impl serde::Serialize) -> String {
@@ -780,8 +894,25 @@ impl Store {
                 fogs.insert(SceneId(id as u64), runs);
             }
         }
+        let mut explored = Vec::new();
+        let mut query = self
+            .db
+            .prepare("SELECT scene, player, mask FROM explored")?;
+        let rows = query.query_map([], |r| {
+            let scene = SceneId(r.get::<_, i64>(0)? as u64);
+            Ok((scene, PlayerId(r.get(1)?), r.get::<_, Vec<u8>>(2)?))
+        })?;
+        for row in rows {
+            let (scene, player, bytes) = row?;
+            if let Ok(runs) = postcard::from_bytes(&bytes) {
+                explored.push((scene, player, runs));
+            }
+        }
         let text = |key: &str| meta::<String>(&self.db, key);
         Ok(SavedBoard {
+            walls: all(&self.db, "walls")?,
+            lights: all(&self.db, "lights")?,
+            explored,
             scenes: all(&self.db, "scenes")?,
             fogs,
             tokens: all(&self.db, "tokens")?,
@@ -820,6 +951,9 @@ impl Store {
                     let key = id.0 as i64;
                     tx.execute("DELETE FROM tokens WHERE scene = ?1", [key])?;
                     tx.execute("DELETE FROM marks WHERE scene = ?1", [key])?;
+                    tx.execute("DELETE FROM walls WHERE scene = ?1", [key])?;
+                    tx.execute("DELETE FROM lights WHERE scene = ?1", [key])?;
+                    tx.execute("DELETE FROM explored WHERE scene = ?1", [key])?;
                     tx.execute(
                         "DELETE FROM meta WHERE key = 'active_scene' AND value = ?1",
                         [key],
@@ -853,6 +987,27 @@ impl Store {
                 BoardRow::Combat(Some(c)) => set("combat", &json(c))?,
                 BoardRow::Combat(None) => unset("combat")?,
                 BoardRow::LifeRule(rule) => set("life_rule", &json(rule))?,
+                BoardRow::Wall(w) => tx.execute(
+                    "INSERT OR REPLACE INTO walls (id, scene, body) VALUES (?1, ?2, ?3)",
+                    params![w.id.0 as i64, w.scene.0 as i64, json(w)],
+                )?,
+                BoardRow::NoWall(id) => drop("walls", id.0)?,
+                BoardRow::Light(l) => tx.execute(
+                    "INSERT OR REPLACE INTO lights (id, scene, body) VALUES (?1, ?2, ?3)",
+                    params![l.id.0 as i64, l.scene.0 as i64, json(l)],
+                )?,
+                BoardRow::NoLight(id) => drop("lights", id.0)?,
+                BoardRow::Explored(scene, player, mask) => tx.execute(
+                    "INSERT OR REPLACE INTO explored (scene, player, mask) VALUES (?1, ?2, ?3)",
+                    params![
+                        scene.0 as i64,
+                        player.0,
+                        postcard::to_stdvec(&mask.runs()).expect("a névoa sempre serializa")
+                    ],
+                )?,
+                BoardRow::NoExplored(scene) => {
+                    tx.execute("DELETE FROM explored WHERE scene = ?1", [scene.0 as i64])?
+                }
             };
         }
         Ok(tx.commit()?)
@@ -1031,6 +1186,12 @@ impl Store {
             target.put_template(&template)?;
             templates.insert(template.reference(), template);
         }
+        if let Some(system) = self.system()? {
+            if system.len() > 40 {
+                return Err(bad("o sistema da mesa está"));
+            }
+            target.set_system(&system)?;
+        }
         let mut ids = std::collections::HashSet::new();
         for mut sheet in self.sheets()? {
             let template = templates
@@ -1051,6 +1212,12 @@ impl Store {
             }
             target.put_proposal(&proposal)?;
         }
+        if !crate::table::copy_pieces(self, target)? {
+            return Err(bad("uma tabela, macro ou baralho está"));
+        }
+        if !crate::table::copy_sounds(self, target)? {
+            return Err(bad("um som está"));
+        }
         self.copy_board(target)
     }
 
@@ -1058,6 +1225,8 @@ impl Store {
         let bad = |what: &str| StoreError::Import(format!("{what} fora do que uma sala aceita"));
         let board = self.board()?;
         let count = |scene: SceneId| board.tokens.iter().filter(|t| t.scene == scene).count();
+        let built = |scene: SceneId| board.walls.iter().filter(|w| w.scene == scene).count();
+        let shining = |scene: SceneId| board.lights.iter().filter(|l| l.scene == scene).count();
         let drawn = |scene: SceneId| board.marks.iter().filter(|m| m.scene == scene).count();
         let mut rows = Vec::new();
         let mut fogs = Vec::new();
@@ -1067,6 +1236,8 @@ impl Store {
                 || !known.insert(scene.id)
                 || count(scene.id) > scene::MAX_TOKENS
                 || drawn(scene.id) > scene::MAX_MARKS
+                || built(scene.id) > light::MAX_WALLS
+                || shining(scene.id) > light::MAX_LIGHTS
             {
                 return Err(bad("uma cena está"));
             }
@@ -1089,6 +1260,32 @@ impl Store {
         {
             return Err(bad("a quantidade de cenas ou encontros está"));
         }
+        for wall in &board.walls {
+            if !wall.fits() || !known.contains(&wall.scene) {
+                return Err(bad("uma parede está"));
+            }
+            rows.push(BoardRow::Wall(wall));
+        }
+        for light in &board.lights {
+            if !light.glow.fits() || !known.contains(&light.scene) {
+                return Err(bad("uma luz está"));
+            }
+            rows.push(BoardRow::Light(light));
+        }
+        let mut explored = Vec::new();
+        for (scene, player, runs) in &board.explored {
+            let scene = board.scenes.iter().find(|s| s.id == *scene);
+            let mask = scene.and_then(|s| Fog::from_runs(s.width, s.height, runs));
+            // Não faz falta: o jogador só explora de novo.
+            if let (Some(scene), Some(mask)) = (scene, mask) {
+                explored.push((scene.id, *player, mask));
+            }
+        }
+        rows.extend(
+            explored
+                .iter()
+                .map(|(s, p, mask)| BoardRow::Explored(*s, *p, mask)),
+        );
         rows.extend(fogs.iter().map(|(id, fog)| BoardRow::Fog(*id, fog)));
         for token in &board.tokens {
             if !token.fits() || !known.contains(&token.scene) {
@@ -1132,6 +1329,12 @@ fn entry_fits(entry: &ChatEntry) -> bool {
     names
         && match &entry.body {
             Body::Text(text) => text.chars().count() <= MAX_TEXT_CHARS,
+            Body::Drawn { title, lines } => {
+                let long: usize = lines.iter().map(|l| l.chars().count()).sum();
+                title.chars().count() <= MAX_TEXT_CHARS
+                    && lines.len() <= 10
+                    && long <= 10 * MAX_TEXT_CHARS
+            }
             Body::Roll(roll) => {
                 let dice: usize = roll
                     .terms
@@ -1382,22 +1585,36 @@ mod tests {
     }
 
     #[test]
-    fn rooms_from_the_second_version_keep_everything() {
-        let dir = tempdir().unwrap();
-        let store = full_room(dir.path());
-        let (path, before) = (store.path().to_owned(), everything(&store));
-        store
-            .db
-            .execute_batch(
-                "DROP TABLE scenes; DROP TABLE tokens; DROP TABLE marks; DROP TABLE encounters;",
-            )
-            .unwrap();
-        store.db.pragma_update(None, "user_version", 2).unwrap();
-        drop(store);
-        let store = Store::open(&path).unwrap();
-        assert_eq!(everything(&store), before);
-        let copies = fs::read_dir(dir.path().join(COPIES_DIR)).unwrap();
-        assert_eq!(copies.count(), 1);
+    fn rooms_from_the_older_versions_keep_everything() {
+        let third = ["scenes", "tokens", "marks", "encounters"];
+        let fourth = ["walls", "lights", "explored", "pieces", "sounds"];
+        for schema in [2, 3] {
+            let dir = tempdir().unwrap();
+            let mut store = full_room(dir.path());
+            // Como a terceira versão gravava: sem os campos de luz e visão.
+            let scene = Scene::new("Covil", 0).unwrap();
+            store.save_board(&[BoardRow::Scene(&scene)]).unwrap();
+            let sql =
+                "UPDATE scenes SET body = json_remove(body, '$.vision', '$.ambient', '$.shared')";
+            store.db.execute(sql, []).unwrap();
+            let (path, before) = (store.path().to_owned(), everything(&store));
+            let newer = if schema == 2 { &third[..] } else { &[] };
+            for table in newer.iter().chain(&fourth) {
+                let sql = format!("DROP TABLE {table}");
+                store.db.execute(&sql, []).unwrap();
+            }
+            store
+                .db
+                .pragma_update(None, "user_version", schema)
+                .unwrap();
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            assert_eq!(everything(&store), before);
+            let scenes = store.board().unwrap().scenes;
+            assert_eq!(scenes, if schema == 3 { vec![scene] } else { vec![] });
+            let copies = fs::read_dir(dir.path().join(COPIES_DIR)).unwrap();
+            assert_eq!(copies.count(), 1);
+        }
     }
 
     #[test]
@@ -1464,7 +1681,10 @@ mod tests {
         };
         store.put_docs(&[&doc]).unwrap();
         let catalog = crate::sheet::catalog::Catalog::built_in();
-        let template = catalog.newest()[0].clone();
+        let template = catalog
+            .latest(crate::sheet::catalog::FIRST_SYSTEM)
+            .unwrap()
+            .clone();
         store.put_template(&template).unwrap();
         let sheet = Sheet::new("Lia", &template).unwrap();
         let id = sheet.id;

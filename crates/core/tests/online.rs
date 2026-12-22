@@ -12,14 +12,17 @@ use moonlight_core::{
     docs::Access,
     invite::Invite,
     library::Library,
+    light::WallKind,
     model::{Action, Audience, Body, ChatEntry, PersonId, PlayerId},
     net::{HostSession, NetMode, PlayerSession},
+    pieces::Card,
     protocol::{
         ALPN, HostMsg, MAX_FROM_HOST, MAX_FROM_PLAYER, PlayerMsg, VERSION, read_msg,
         write_greeting, write_msg,
     },
     scene::{BoardUpdate, FogShape, LifeRule, Pt, SceneId, Seed, Size, TokenId},
     sheet::{Change, Value, catalog::Catalog},
+    sound::{Playlist, Sound, SoundId},
     table::{Event, Status},
 };
 use tempfile::TempDir;
@@ -109,7 +112,7 @@ impl Seen {
             .iter()
             .filter_map(|e| match &e.body {
                 Body::Text(t) => Some(t.as_str()),
-                Body::Roll(_) => None,
+                Body::Roll(_) | Body::Drawn { .. } => None,
             })
             .collect()
     }
@@ -594,7 +597,7 @@ fn hidden_documents_never_reach_the_network_or_the_players_disk() {
     });
     assert_eq!(got, Some(png(200_000)), "a imagem chega inteira e em ordem");
     caio.act(Action::NewSheet {
-        template: catalog().newest()[0].reference(),
+        template: catalog().latest("quinta-edicao-2024").unwrap().reference(),
         name: "FICHA-DO-CAIO".into(),
         owner: None,
     });
@@ -602,7 +605,7 @@ fn hidden_documents_never_reach_the_network_or_the_players_disk() {
         Event::Sheet(s) => Some(s.sheet.clone()),
         _ => None,
     });
-    let template = catalog().newest()[0].clone();
+    let template = catalog().latest("quinta-edicao-2024").unwrap().clone();
     library.sync([1; 32], "Mina", &sheet, &template).unwrap();
     host.table(|t| t.set_access(open, Access::GmOnly).unwrap());
     sees.until(Duration::from_secs(20), |e| {
@@ -622,7 +625,7 @@ fn a_sheet_edited_away_from_the_table_comes_back_for_review() {
     let host_key = *invite.host.id.as_bytes();
     let home = tempfile::tempdir().unwrap();
     let mut library = Library::load(home.path());
-    let template = catalog().newest()[0].clone();
+    let template = catalog().latest("quinta-edicao-2024").unwrap().clone();
     let limit = Duration::from_secs(20);
     let strength = |n| Change::Field {
         field: "for".into(),
@@ -845,6 +848,138 @@ fn sees_scene(sees: &Seen) -> SceneId {
     let scenes = sees.all.iter().filter_map(board);
     let last = scenes.filter_map(|b| b.scene.clone()).next_back();
     last.flatten().expect("há uma cena").id
+}
+
+/// Visão, cartas e som juntos: Ana só escuta a rede, Bia joga, cai e volta.
+#[test]
+fn unseen_rooms_hands_and_songs_stay_with_the_gm() {
+    // Solta a porta antes de o mestre usá-la.
+    let free = || UdpSocket::bind("127.0.0.1:0")?.local_addr();
+    let port = free().unwrap().port();
+    let fixed = NetMode::Loopback { port };
+    let room = room();
+    let (mut host, mut gm) = room.host(fixed);
+    let invite = gm.invite();
+    let limit = Duration::from_secs(40);
+    let tap = Tap::join(&room.rt, &invite, "Ana", 1);
+    let (bia, mut sees) = room.join(&invite, "Bia", 2, LOCAL);
+    sees.status(Status::Connected);
+    tap.until("Bia");
+
+    let song = |mark: &str| [b"ID3".as_slice(), mark.repeat(9000).as_bytes()].concat();
+    let new_sound = |name: &str| Sound {
+        id: SoundId::random(),
+        name: name.into(),
+        effect: false,
+        millis: 600_000,
+    };
+    let [now, next, later] = ["TEMA-ATUAL", "TEMA-SEGUINTE", "TEMA-DO-TRAIDOR"].map(new_sound);
+    let (deck, list, door) = host.table(|t| {
+        let scene = t.new_scene("Covil").unwrap();
+        t.set_map(scene, Some(&noisy_map())).unwrap();
+        let mut s = t.scene_list().scenes[0].clone();
+        s.vision = true;
+        t.edit_scene(s).unwrap();
+        let (top, a, b, end) = (0, 500, 600, 1100);
+        let at = |y| Pt::new(700, y);
+        t.add_walls(scene, &[at(top), at(a)], WallKind::Wall, false)
+            .unwrap();
+        t.add_walls(scene, &[at(b), at(end)], WallKind::Wall, false)
+            .unwrap();
+        let door = t.add_walls(scene, &[at(a), at(b)], WallKind::Door, true);
+        let ids = t.add_tokens(scene, &[group("Heroína", 1)], Pt::new(600, 550), false);
+        let mut token = t.find_token(ids.unwrap()[0]).unwrap().clone();
+        token.owner = Some(player_id(2));
+        t.edit_token(token).unwrap();
+        t.add_tokens(scene, &[group("EMBOSCADA", 2)], Pt::new(900, 550), false)
+            .unwrap();
+        t.activate(Some(scene)).unwrap();
+
+        let cards = (0..40).map(|n| Card {
+            name: format!("CARTA-{n:02}-"),
+            text: String::new(),
+        });
+        let deck = t
+            .write_deck(None, "Destino", true, cards.collect())
+            .unwrap();
+        for (sound, mark) in [(&now, "ATUAL"), (&next, "SEGUINTE"), (&later, "TRAIDOR")] {
+            t.add_sound(sound.clone(), &song(mark)).unwrap();
+        }
+        let list = Playlist {
+            name: "LISTA-SECRETA".into(),
+            tracks: vec![now.id, next.id, later.id],
+            ..Playlist::new()
+        };
+        t.save_playlist(list.clone()).unwrap();
+        t.play(list.id, None).unwrap();
+        (deck, list, door.unwrap()[0])
+    });
+    bia.act(Action::DrawCards { deck, count: 3 });
+    let hand = |e: &Event| match e {
+        Event::Deck(view) if view.hand.len() == 3 => Some(view.hand.clone()),
+        _ => None,
+    };
+    let cards = sees.until(limit, hand);
+    let playing = |e: &Event| match e {
+        Event::Music(Some(m)) => Some(m.clone()),
+        _ => None,
+    };
+    let music = sees
+        .all
+        .iter()
+        .find_map(playing)
+        .unwrap_or_else(|| sees.until(limit, playing));
+    assert_eq!((music.track, music.next), (now.id, Some(next.id)));
+    let fetch = |sees: &mut Seen, id| {
+        bia.want_sound(id);
+        sees.until(limit, |e| match e {
+            Event::Sound { id: got, bytes } if *got == id => Some(bytes.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(fetch(&mut sees, now.id).as_deref(), Some(&*song("ATUAL")));
+    assert!(
+        fetch(&mut sees, later.id).is_none(),
+        "ainda não é a hora dela"
+    );
+
+    // Uma porta secreta fechada não chega a ninguém, nem o que há atrás.
+    let boards = || sees.all.iter().filter_map(board);
+    assert!(boards().all(|b| b.tokens.iter().all(|t| t.mine)));
+    assert!(boards().all(|b| b.walls.is_empty()));
+
+    // A rede cai e volta: a mão, a música e o que ela explorou continuam.
+    let offline = host.go_offline().unwrap();
+    room.rt.block_on(offline).unwrap();
+    sees.until(limit, |e| {
+        matches!(e, Event::Status(s) if *s != Status::Connected).then_some(())
+    });
+    host.go_online(fixed).unwrap();
+    sees.status(Status::Connected);
+    assert_eq!(sees.until(limit, hand), cards);
+    assert_eq!(sees.until(limit, playing), music);
+    host.act(Action::UseDoor(door)).unwrap();
+    // Os dois monstros aparecem, sem o nome: ele nunca vai.
+    let monsters = |e: &Event| {
+        let new = board(e)?.tokens.iter().filter(|t| !t.mine).count();
+        (new == 2).then_some(())
+    };
+    sees.until(limit, monsters);
+    host.table(|t| t.delete_playlist(list.id)).unwrap();
+
+    // O que Ana recebeu, byte a byte.
+    let secrets = [
+        "EMBOSCADA",
+        "CARTA-",
+        "TEMA-",
+        "LISTA-SECRETA",
+        "ATUALATUAL",
+        "TRAIDORTRAIDOR",
+        "Heroína",
+    ];
+    for text in secrets {
+        assert!(!tap.has(text), "{text} passou pela rede");
+    }
 }
 
 #[test]

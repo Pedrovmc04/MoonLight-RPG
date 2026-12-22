@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn changes_are_described_in_words() {
         let catalog = Catalog::built_in();
-        let template = catalog.newest()[0].clone();
+        let template = catalog.latest("quinta-edicao-2024").unwrap().clone();
         let mut sheet = Sheet::new("Lia", &template).unwrap();
         let change = Change::Field {
             field: "limite_des".into(),

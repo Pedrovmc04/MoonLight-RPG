@@ -16,6 +16,7 @@ use eframe::egui::{
 };
 use moonlight_core::{
     docs::ImageId,
+    light::{BRIGHT, DIM, Light, Sheet as LightSheet, Wall, WallKind},
     scene::{
         self, AreaKind, Fog, Grid, GridKind, LifeView, Pt, SceneView, Shape as Drawn, TokenView,
         tile_rect,
@@ -212,18 +213,23 @@ impl MapTiles {
     }
 }
 
-/// Textura da névoa: transparente onde foi revelado.
-pub fn fog_texture(ctx: &Context, fog: &Fog) -> TextureHandle {
-    let (width, height, _) = fog.size();
+/// O que escurece o mapa: a névoa, o que só se lembra e a luz fraca.
+pub fn shade(size: (u32, u32), fog: Option<&Fog>, light: Option<&LightSheet>) -> ColorImage {
+    let (width, height, _) = Fog::new(size.0, size.1).size();
+    let veil = |alpha| Color32::from_rgba_unmultiplied(FOG.r(), FOG.g(), FOG.b(), alpha);
+    let (dim, remembered) = (veil(85), veil(170));
     let pixels = (0..width * height).map(|i| {
-        if fog.is_open(i % width, i / width) {
-            Color32::TRANSPARENT
-        } else {
-            FOG
+        let (x, y) = (i % width, i / width);
+        if fog.is_some_and(|f| !f.is_open(x, y)) {
+            return FOG;
+        }
+        match light.map(|l| l.level(x, y)) {
+            None | Some(BRIGHT) => Color32::TRANSPARENT,
+            Some(DIM) => dim,
+            Some(_) => remembered,
         }
     });
-    let image = ColorImage::new([width as usize, height as usize], pixels.collect());
-    ctx.load_texture("nevoa", image, TextureOptions::LINEAR)
+    ColorImage::new([width as usize, height as usize], pixels.collect())
 }
 
 impl Lens<'_> {
@@ -257,8 +263,8 @@ impl Lens<'_> {
             .rect_stroke(self.scene_rect(scene), 0.0, edge, egui::StrokeKind::Outside);
     }
 
-    pub fn fog(&self, scene: &SceneView, fog: &Fog, texture: TextureId, opacity: u8) {
-        let (width, height, step) = fog.size();
+    pub fn shade(&self, scene: &SceneView, texture: TextureId, opacity: u8) {
+        let (width, height, step) = Fog::new(scene.width, scene.height).size();
         let end = [scene.width, scene.height].map(|v| v as f32);
         let uv = pos2(
             end[0] / (width * step) as f32,
@@ -404,6 +410,76 @@ impl Lens<'_> {
         if hidden && let Some(at) = shape.anchors().first() {
             self.badge(self.at(point(*at)), Icon::Secret);
         }
+    }
+
+    /// Uma parede inteira, para o mestre.
+    pub fn wall(&self, wall: &Wall, chosen: bool) {
+        let ends = [self.at(point(wall.a)), self.at(point(wall.b))];
+        let ink = match wall.kind {
+            WallKind::Wall => Color32::from_rgb(255, 178, 64),
+            WallKind::Window => Color32::from_rgb(110, 205, 255),
+            WallKind::Door => Color32::from_rgb(222, 140, 255),
+        };
+        let thick = if chosen { 6.0 } else { 3.5 };
+        let dark = Stroke::new(thick + 3.0, Color32::from_black_alpha(170));
+        self.painter.line_segment(ends, dark);
+        let stroke = Stroke::new(thick, ink);
+        if wall.kind == WallKind::Wall {
+            self.painter.line_segment(ends, stroke);
+        } else {
+            // Tracejada: dá para ver que não é parede mesmo sem a cor.
+            let dashes = Shape::dashed_line(&ends, stroke, 8.0, 5.0);
+            self.painter.extend(dashes);
+        }
+        for end in ends {
+            self.painter.circle_filled(end, thick * 0.9, ink);
+        }
+    }
+
+    /// Porta como todos veem: uma folha no vão, aberta ou fechada.
+    pub fn door(&self, wall: &Wall, icon: Option<Icon>, hot: bool) {
+        let (a, b) = (self.at(point(wall.a)), self.at(point(wall.b)));
+        let way = b - a;
+        let end = if wall.open {
+            a + way.rot90() * 0.8 + way * 0.25
+        } else {
+            b
+        };
+        let wood = Color32::from_rgb(150, 98, 52);
+        let thick = (way.length() * 0.12).clamp(3.0, 9.0);
+        let dark = Stroke::new(thick + 3.0, Color32::from_black_alpha(200));
+        self.painter.line_segment([a, end], dark);
+        self.painter.line_segment([a, end], Stroke::new(thick, wood));
+        if hot || icon.is_some() {
+            self.badge(a + way / 2.0, icon.unwrap_or(Icon::Door));
+        }
+    }
+
+    pub fn lamp(&self, grid: &Grid, light: &Light, chosen: bool) {
+        let at = self.at(point(light.at));
+        let long = |tenths: u16| {
+            f32::from(tenths) / 10.0 * grid.side() as f32 * self.camera.zoom
+        };
+        let ink = Color32::from_rgb(255, 214, 110);
+        if light.on || chosen {
+            for (reach, width) in [(light.glow.bright, 2.0), (light.glow.dim, 1.0)] {
+                self.painter
+                    .circle_stroke(at, long(reach), Stroke::new(width, ink));
+            }
+        }
+        let (back, front) = if light.on {
+            (ink, Color32::BLACK)
+        } else {
+            (self.t.raised, self.t.muted)
+        };
+        let edge = if chosen {
+            Stroke::new(3.0, self.t.accent_text)
+        } else {
+            Stroke::new(1.5, Color32::from_black_alpha(190))
+        };
+        self.painter.circle(at, 12.0, back, edge);
+        let rect = Rect::from_center_size(at, Vec2::splat(17.0));
+        icons::paint(self.painter, rect, Icon::Lamp, front);
     }
 
     fn badge(&self, at: Pos2, icon: Icon) {

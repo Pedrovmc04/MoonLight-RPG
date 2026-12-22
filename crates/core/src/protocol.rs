@@ -10,13 +10,15 @@ use crate::{
     docs::{DocId, DocView, ImageId},
     invite::Token,
     model::{Action, ChatEntry, Person, PlayerId, Reject},
+    pieces::{DeckView, Desk},
     scene::{BoardUpdate, Pt},
     sheet::{Sheet, SheetId, TemplateRef},
+    sound::{Music, SoundId},
     store::Decision,
 };
 
 pub const ALPN: &[u8] = b"moonlight-rpg";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Antes de se apresentar, ninguém manda nada maior que isto.
 pub const MAX_HELLO: usize = 1024;
 /// Cabe uma ficha inteira com o modelo dela.
@@ -41,6 +43,10 @@ pub enum PlayerMsg {
     },
     /// Pede uma imagem citada em um documento liberado.
     GetImage(ImageId),
+    /// Pede um som que toca agora ou em seguida.
+    GetSound(SoundId),
+    /// Para acertar o relógio com o do mestre. O número volta igual.
+    Clock(u32),
 }
 
 /// Modelo que o mestre oferece para fichas novas.
@@ -108,6 +114,25 @@ pub enum HostMsg {
     Ping {
         at: Pt,
         name: String,
+    },
+    Desk(Desk),
+    Deck(DeckView),
+    /// O que toca agora; `None` para o silêncio.
+    Music(Option<Music>),
+    /// Efeito que começou em `at`, no relógio do mestre.
+    Effect {
+        id: SoundId,
+        at: i64,
+    },
+    SoundPart {
+        id: SoundId,
+        total: u32,
+        bytes: Vec<u8>,
+    },
+    SoundMissing(SoundId),
+    Clock {
+        echo: u32,
+        now: i64,
     },
     /// O mestre removeu o jogador.
     Removed,
