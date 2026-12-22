@@ -770,10 +770,9 @@ impl Table {
     ) -> Result<(), Reject> {
         let template = self.template_of(who, id)?;
         let (label, expr) = self.sheets[&id].sheet.roll(&template, roll)?;
-        let mut expr = Expr::parse(&expr)?;
-        if mode != Mode::Normal {
-            expr = expr.with_mode(mode)?;
-        }
+        let expr = Expr::parse(&expr)?;
+        // Vantagem não muda o dano nem os sistemas sem d20.
+        let expr = expr.clone().with_mode(mode).unwrap_or(expr);
         let mut roll = expr.roll(&mut rand::rng());
         roll.label = Some(label);
         let audience = if secret {

@@ -282,7 +282,7 @@ impl DeskView {
                                 .and_then(|h| h.table(|t| t.random_table(id).cloned()));
                         }
                     }
-                    let roll = Btn::new(Kind::Secondary, "Sortear").icon(Icon::Die);
+                    let roll = main_action(ui, Icon::Die, "Sortear");
                     if roll.enabled(cx.connected).show(ui, t).clicked() {
                         let secret = gm && self.secret;
                         out.push(Ask::Act(Action::RollTable { table: id, secret }));
@@ -429,7 +429,7 @@ impl DeskView {
                             self.edited = Some(m.clone());
                         }
                     }
-                    let run = Btn::new(Kind::Secondary, "Usar").icon(Icon::Macro);
+                    let run = main_action(ui, Icon::Macro, "Usar");
                     if run.enabled(cx.connected).show(ui, t).clicked() {
                         out.push(Ask::Act(Action::RunMacro(m.id)));
                     }
@@ -822,6 +822,15 @@ pub fn row(ui: &mut Ui, t: &Tokens, add: impl FnOnce(&mut Ui)) {
         let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), add);
     });
+}
+
+/// Botão principal de um cartão. Sem espaço, fica só o ícone, para o nome caber.
+pub fn main_action<'a>(ui: &Ui, icon: Icon, name: &'a str) -> Btn<'a> {
+    if ui.available_width() < 240.0 {
+        Btn::icon_only(icon, name)
+    } else {
+        Btn::new(Kind::Secondary, name).icon(icon)
+    }
 }
 
 pub fn left(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {

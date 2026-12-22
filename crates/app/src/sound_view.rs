@@ -22,7 +22,7 @@ use crate::{
     audio::{Speaker, Volume, measure},
     board::{Ask, Context},
     design::{COLUMN, Tokens, space},
-    desk::{left, row, save_or_cancel},
+    desk::{left, main_action, row, save_or_cancel},
     icons::Icon,
     native::{self, Picker},
     settings::Settings,
@@ -357,7 +357,7 @@ impl SoundView {
                     {
                         self.list = Some(list.clone());
                     }
-                    let play = Btn::new(Kind::Secondary, "Tocar").icon(Icon::Play);
+                    let play = main_action(ui, Icon::Play, "Tocar");
                     let on = self.records.playing == Some(list.id);
                     if play.selected(on).show(ui, t).clicked() {
                         cx.gm(out, |t| t.play(list.id, None));
@@ -627,6 +627,7 @@ pub fn volumes(ui: &mut Ui, t: &Tokens, settings: &mut Settings) {
     ui.label(RichText::new("O volume é só seu; ninguém mais percebe.").color(t.muted));
     let width = ui.text_style_height(&egui::TextStyle::Body) * 5.0;
     let height = ui.spacing().interact_size.y;
+    ui.spacing_mut().slider_width = (ui.available_width() - width - 70.0).clamp(60.0, 160.0);
     for (name, value) in [
         ("Música", &mut settings.music),
         ("Efeitos", &mut settings.effects),

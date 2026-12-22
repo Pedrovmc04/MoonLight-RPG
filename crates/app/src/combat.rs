@@ -6,7 +6,7 @@ use eframe::egui::{Align, DragValue, Label, Layout, RichText, ScrollArea, Sense,
 use moonlight_core::{
     docs::fold,
     model::Action,
-    scene::{EncounterId, Look, MAX_COUNT, MAX_NAME, Seed, Size, TokenId},
+    scene::{CombatView, EncounterId, Look, MAX_COUNT, MAX_NAME, Seed, Size, TokenId},
     srd::{Monster, Spell, srd},
 };
 
@@ -20,6 +20,15 @@ use crate::{
     markdown::Page,
     widgets::{Btn, Kind, bold, empty_state, field, message, segmented, title},
 };
+
+/// O que o botão que passa a vez faz agora.
+pub fn next_label(combat: &CombatView) -> &'static str {
+    match combat.round {
+        0 => "Começar",
+        _ if combat.waiting => "Começar rodada",
+        _ => "Próximo turno",
+    }
+}
 
 #[derive(Default)]
 pub struct Extras {
@@ -98,12 +107,10 @@ impl Extras {
             ui.label(title(heading));
             if let Some(scene) = scene.filter(|_| gm) {
                 ui.horizontal_wrapped(|ui| {
-                    let label = if combat.round == 0 {
-                        "Começar"
-                    } else {
-                        "Próximo turno"
-                    };
-                    if Btn::new(Kind::Primary, label).show(ui, t).clicked() {
+                    if Btn::new(Kind::Primary, next_label(&combat))
+                        .show(ui, t)
+                        .clicked()
+                    {
                         cx.gm(&mut out, |t| t.next_turn());
                     }
                     if combat.round > 0
@@ -129,10 +136,12 @@ impl Extras {
                 ui.horizontal_wrapped(|ui| add_buttons(ui, t, board, cx, scene, &mut out));
             }
             if combat.waiting {
-                let text = format!(
-                    "Rodada nova: todos rolam {} de novo.",
-                    combat.label.to_lowercase()
-                );
+                let label = combat.label.to_lowercase();
+                let text = if combat.fighters.iter().any(|f| f.initiative.is_none()) {
+                    format!("Rodada nova: cada um rola {label} de novo.")
+                } else {
+                    "Rodada nova: todos já rolaram.".to_owned()
+                };
                 message(ui, Icon::Die, t.accent_text, text);
             }
             ui.add_space(space::S);

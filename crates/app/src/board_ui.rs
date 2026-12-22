@@ -19,6 +19,7 @@ use moonlight_core::{
 
 use crate::{
     board::{Ask, Board, Brush, Context, Tool},
+    combat::next_label,
     design::{Tokens, radius, space},
     dock::Tab,
     icons::Icon,
@@ -563,6 +564,7 @@ impl Board {
             Some(token) => {
                 format!("Vez de {}", token.name.as_deref().unwrap_or("uma criatura"))
             }
+            None if self.combat.as_ref().is_some_and(|c| c.waiting) => "Rodada nova".into(),
             None => "Vez de alguém que você não vê".into(),
         }
     }
@@ -582,11 +584,7 @@ impl Board {
             .find(|f| f.mine && f.initiative.is_none());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if gm {
-                let label = if started {
-                    "Próximo turno"
-                } else {
-                    "Começar"
-                };
+                let label = next_label(&combat);
                 if Btn::new(Kind::Primary, label).show(ui, t).clicked() {
                     cx.gm(out, |t| t.next_turn());
                 }
@@ -645,11 +643,7 @@ impl Board {
         }
         if gm {
             ui.horizontal_wrapped(|ui| {
-                let label = if combat.round == 0 {
-                    "Começar"
-                } else {
-                    "Próximo turno"
-                };
+                let label = next_label(&combat);
                 if Btn::new(Kind::Primary, label).show(ui, t).clicked() {
                     cx.gm(out, |t| t.next_turn());
                 }

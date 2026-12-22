@@ -224,7 +224,10 @@ impl Sheets {
                 (Mode::Advantage, "Vantagem", "Vant."),
                 (Mode::Disadvantage, "Desvantagem", "Desv."),
             ];
-            segmented(ui, t, cx.mode, &options);
+            // Vantagem é do d20: em um sistema sem ele, a escolha só atrapalha.
+            if template.source.contains("d20") {
+                segmented(ui, t, cx.mode, &options);
+            }
             if cx.secret {
                 ui.label(RichText::new("Rolagem secreta ligada").color(t.warn));
             }
