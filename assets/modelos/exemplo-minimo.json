@@ -1,0 +1,57 @@
+{
+  "formato": 1,
+  "id": "exemplo-minimo",
+  "versao": 1,
+  "nome": "Exemplo mínimo",
+  "painel": [{"nome": "Fôlego", "campo": "folego"}, {"nome": "Guarda", "campo": "guarda"}],
+  "secoes": [
+    {
+      "nome": "Aventureiro",
+      "campos": [
+        {"id": "oficio", "nome": "Ofício", "tipo": "texto"},
+        {"id": "vigor", "nome": "Vigor", "tipo": "numero", "min": 0, "max": 5, "padrao": 1},
+        {"id": "astucia", "nome": "Astúcia", "tipo": "numero", "min": 0, "max": 5, "padrao": 1},
+        {
+          "id": "folego",
+          "nome": "Fôlego",
+          "tipo": "numero",
+          "min": 0,
+          "max": 50,
+          "padrao": 5,
+          "maximo": "folego_max"
+        },
+        {
+          "id": "folego_max",
+          "nome": "Fôlego máximo",
+          "tipo": "numero",
+          "min": 1,
+          "max": 50,
+          "padrao": 5,
+          "oculto": true
+        },
+        {"id": "guarda", "nome": "Guarda", "tipo": "calculo", "formula": "3 + max(vigor, astucia)"},
+        {
+          "id": "correr",
+          "nome": "Correr",
+          "tipo": "teste",
+          "formula": "vigor",
+          "bonus": "2",
+          "niveis": 3,
+          "rolagem": "2d6 + {correr}"
+        }
+      ]
+    },
+    {
+      "nome": "Bolsa",
+      "lista": {
+        "id": "bolsa",
+        "item": "objeto",
+        "colunas": [
+          {"id": "objeto", "nome": "Nome", "tipo": "texto"},
+          {"id": "estrago", "nome": "Estrago", "tipo": "dados", "resumo": true}
+        ],
+        "rolagens": [{"nome": "Usar", "rolagem": "{estrago} + {vigor}"}]
+      }
+    }
+  ]
+}

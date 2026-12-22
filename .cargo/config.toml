@@ -1,0 +1,3 @@
+# O programa leva junto a biblioteca C: quem baixa não precisa instalar mais nada.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

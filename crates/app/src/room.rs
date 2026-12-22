@@ -1,0 +1,1880 @@
+//! A mesa: barra em cima, arquivos à esquerda, abas no centro e chat à direita.
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::mpsc::{Receiver, channel},
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{
+    self, Align, Align2, Area, CentralPanel, CornerRadius, CursorIcon, Frame, Id, Label, Layout,
+    Margin, Order, Panel, Popup, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
+    TextStyle, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+};
+use moonlight_core::{
+    library::Library,
+    model::{Action, Person, PersonId, PlayerId},
+    net::{HostSession, NetMode, PlayerSession},
+    sheet::SheetId,
+    store::{Decision, EXPORT_EXTENSION},
+    table::{Event, GmError, Status},
+};
+
+use crate::{
+    board::{self, Ask as BoardAsk, Board},
+    chat::{Chat, ChatAction, Viewer},
+    combat::{self, Extras},
+    design::{COLUMN, DIALOG, Tokens, line, radius, space},
+    dock::{Dock, Node, Pane, Side, Tab},
+    documents::{self, Documents, NewDoc},
+    files::{self, Click, Files},
+    icons::{self, Icon},
+    native::{Ask, Picker, file_name},
+    settings::Settings,
+    settings_view,
+    sheets::{self, NewSheet, Request, Sheets},
+    widgets::{
+        Btn, Kind, avatar, bold, confirm, empty_state, focus_ring, inline_icon, message, title,
+    },
+};
+
+const NOTICE_TIME: Duration = Duration::from_secs(10);
+/// Abaixo desta largura, o painel esquerdo se recolhe sozinho.
+const NARROW: f32 = 960.0;
+const TAB_WIDTH: f32 = 200.0;
+const TAB_LEAST: f32 = 96.0;
+/// Menor divisão do centro que ainda dá para usar.
+const PANE_LEAST: Vec2 = vec2(230.0, 170.0);
+const DIVIDER: f32 = 6.0;
+
+enum Session {
+    Host(HostSession),
+    Player {
+        session: PlayerSession,
+        /// Quem mestra esta sala, para achar as fichas dela em “Minhas fichas”.
+        host: [u8; 32],
+    },
+}
+
+struct Notice {
+    at: Instant,
+    text: String,
+    /// Deu certo, em vez de precisar de atenção.
+    good: bool,
+    /// Aba que o aviso oferece abrir.
+    open: Option<Tab>,
+}
+
+/// Onde a aba arrastada vai cair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drop {
+    Strip(u32, usize),
+    Split(u32, Side),
+}
+
+pub struct Room {
+    session: Session,
+    events: Receiver<Event>,
+    pub name: String,
+    /// Nome com que as abas desta sala são guardadas.
+    pub key: String,
+    you: PersonId,
+    status: Status,
+    /// Já entrou ao menos uma vez.
+    pub joined: bool,
+    people: Vec<Person>,
+    chat: Chat,
+    board: Board,
+    extras: Extras,
+    docs: Documents,
+    sheets: Sheets,
+    files: Files,
+    /// Fichas do jogador com mudanças que o mestre ainda não respondeu.
+    waiting: Vec<SheetId>,
+    /// Uma ficha acabou de ser pedida: a próxima que chegar abre.
+    expecting: Option<Instant>,
+    new_doc: Option<NewDoc>,
+    new_sheet: Option<NewSheet>,
+    notices: Vec<Notice>,
+    pub dock: Dock,
+    /// Abas que chegaram e ainda não foram vistas.
+    unseen: HashSet<Tab>,
+    dragging: Option<Tab>,
+    exporting: Option<Picker>,
+    saving_copy: Option<Receiver<Result<(), String>>>,
+    copied: Option<Instant>,
+    removing: Option<(PlayerId, String)>,
+    left_open: bool,
+    chat_open: bool,
+    was_narrow: bool,
+    /// Chegou mensagem com a conversa recolhida.
+    unread: bool,
+}
+
+impl Room {
+    pub fn host(session: HostSession, events: Receiver<Event>, settings: &Settings) -> Self {
+        let stem = session.table(|t| {
+            t.path()
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+        });
+        let key = format!("mestre:{}", stem.unwrap_or_default());
+        let session = Session::Host(session);
+        Self::new(session, events, PersonId::Gm, Status::Local, key, settings)
+    }
+
+    pub fn player(
+        session: PlayerSession,
+        events: Receiver<Event>,
+        host: [u8; 32],
+        settings: &Settings,
+    ) -> Self {
+        // O identificador certo chega com as boas-vindas do mestre.
+        let you = PersonId::Player(PlayerId([0; 32]));
+        let key = format!("jogador:{}", data_encoding::HEXLOWER.encode(&host));
+        let session = Session::Player { session, host };
+        Self::new(session, events, you, Status::Connecting, key, settings)
+    }
+
+    fn new(
+        session: Session,
+        events: Receiver<Event>,
+        you: PersonId,
+        status: Status,
+        key: String,
+        settings: &Settings,
+    ) -> Self {
+        Self {
+            session,
+            events,
+            name: String::new(),
+            dock: settings.layout(&key),
+            key,
+            you,
+            status,
+            joined: false,
+            people: Vec::new(),
+            chat: Chat::default(),
+            board: Board::default(),
+            extras: Extras::default(),
+            docs: Documents::default(),
+            sheets: Sheets::default(),
+            files: Files::default(),
+            waiting: Vec::new(),
+            expecting: None,
+            new_doc: None,
+            new_sheet: None,
+            notices: Vec::new(),
+            unseen: HashSet::new(),
+            dragging: None,
+            exporting: None,
+            saving_copy: None,
+            copied: None,
+            removing: None,
+            left_open: true,
+            chat_open: true,
+            was_narrow: false,
+            unread: false,
+        }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, library: &mut Library) {
+        while let Ok(event) = self.events.try_recv() {
+            self.handle(ctx, event, library);
+        }
+        let host = match &self.session {
+            Session::Host(host) => Some(host),
+            Session::Player { .. } => None,
+        };
+        self.board.poll(ctx, host);
+        let dock = &self.dock;
+        self.extras
+            .keep(|tab| dock.panes().iter().any(|p| p.tabs.contains(&tab)));
+        for id in self.board.images.take_wanted() {
+            match &self.session {
+                Session::Host(host) => {
+                    let bytes = host.table(|t| t.image(id)).ok().flatten();
+                    self.board.images.arrived(ctx, id, bytes.map(Into::into));
+                }
+                Session::Player { session, .. } => session.want_image(id),
+            }
+        }
+        self.docs.images.poll(ctx);
+        for id in self.docs.images.take_wanted() {
+            match &self.session {
+                Session::Host(host) => {
+                    let bytes = host.table(|t| t.image(id)).ok().flatten();
+                    self.docs.images.arrived(ctx, id, bytes.map(Into::into));
+                }
+                Session::Player { session, .. } => session.want_image(id),
+            }
+        }
+        if let Session::Host(host) = &self.session
+            && let Some(left) = self.docs.flush(host, false)
+        {
+            ctx.request_repaint_after(left);
+        }
+        let dock = &self.dock;
+        let actions = self
+            .sheets
+            .flush(|id| dock.shows(Tab::Sheet(id)), dock.shows(Tab::Party));
+        for action in actions {
+            self.act(action);
+        }
+        self.poll_export(ctx);
+    }
+
+    /// Envia tudo que foi escrito e ainda não saiu, antes de fechar a sala.
+    pub fn finish(&mut self) {
+        if let Session::Host(host) = &self.session {
+            self.docs.flush(host, true);
+        }
+        for action in self.sheets.flush(|_| false, false) {
+            self.act(action);
+        }
+    }
+
+    fn handle(&mut self, ctx: &egui::Context, event: Event, library: &mut Library) {
+        match event {
+            Event::Room { name, you } => {
+                self.name = name;
+                self.you = you;
+            }
+            Event::History {
+                reset,
+                start,
+                entries,
+            } => self.chat.history(reset, start, entries),
+            Event::Entry(entry) => {
+                self.unread |= !self.chat_open;
+                self.chat.push(entry);
+            }
+            Event::People(people) => self.people = people,
+            Event::Status(status) => {
+                self.joined |= status == Status::Connected;
+                if matches!(status, Status::Ended(_)) {
+                    // Fora da sala, o que era do mestre sai da memória.
+                    self.docs.clear();
+                    self.board.clear();
+                }
+                self.status = status;
+            }
+            Event::Notice(text) => {
+                self.board.rejected();
+                self.notice(text);
+            }
+            Event::Shelf(shelf) => {
+                self.docs.keep_only(&shelf.docs);
+                self.sheets.keep_only(&shelf.sheets);
+                self.dock.keep(|tab| match tab {
+                    Tab::Doc(id) => shelf.docs.contains(&id),
+                    Tab::Sheet(id) => shelf.sheets.contains(&id),
+                    Tab::Monster(_) | Tab::Spell(_) => combat::entry_name(tab).is_some(),
+                    _ => true,
+                });
+                if let Session::Player { host, .. } = &self.session {
+                    let host = *host;
+                    for decision in &shelf.decided {
+                        self.decided(library, *decision);
+                    }
+                    if let Err(e) = library.keep_only(&host, &shelf.sheets) {
+                        self.notice(e.to_string());
+                    }
+                    self.waiting.clear();
+                    for (sheet, draft) in library.drafts(&host) {
+                        self.waiting.push(sheet);
+                        self.act(Action::Propose {
+                            sheet,
+                            draft: draft.id,
+                            changes: draft.changes,
+                        });
+                    }
+                }
+            }
+            Event::Templates(offered) => self.sheets.offered = offered,
+            Event::Template(template) => {
+                let reference = template.reference();
+                self.sheets.templates.insert(reference, template);
+            }
+            Event::Sheet(mut room) => {
+                let id = room.sheet.id;
+                let template = self.sheets.templates.get(&room.sheet.template).cloned();
+                if let (Session::Player { host, .. }, Some(template)) = (&self.session, &template) {
+                    // O que vem da rede passa pelo modelo antes de ir para o disco.
+                    let synced = room
+                        .sheet
+                        .clone()
+                        .sanitized(template)
+                        .map_err(Into::into)
+                        .and_then(|clean| {
+                            room.sheet = clean;
+                            library.sync(*host, &self.name, &room.sheet, template)
+                        });
+                    if let Err(e) = synced {
+                        self.notice(format!("A cópia desta ficha não foi salva aqui. {e}"));
+                    }
+                }
+                let new = self.sheets.name(id).is_none();
+                self.sheets.received(room);
+                if new
+                    && self
+                        .expecting
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
+                {
+                    self.expecting = None;
+                    self.dock.open(Tab::Sheet(id));
+                }
+            }
+            Event::SheetGone(id) => {
+                if let Session::Player { host, .. } = &self.session {
+                    let done = library.unlink(host, id);
+                    let name = self.sheets.name(id).unwrap_or("Uma ficha").to_owned();
+                    self.waiting.retain(|w| *w != id);
+                    self.notice(match done {
+                        Ok(()) => format!(
+                            "“{name}” não é mais sua nesta sala. Sua cópia continua em Minhas fichas."
+                        ),
+                        Err(e) => e.to_string(),
+                    });
+                }
+                self.sheets.gone(id);
+                self.dock.close(Tab::Sheet(id));
+            }
+            Event::Proposals(proposals) => self.sheets.proposals(proposals),
+            Event::Decided(decision) => self.decided(library, decision),
+            Event::Doc(doc) => self.docs.received(doc),
+            Event::DocGone(id) => {
+                self.docs.gone(id);
+                self.unseen.remove(&Tab::Doc(id));
+                self.dock.close(Tab::Doc(id));
+            }
+            Event::ShowDoc(id) => {
+                let tab = Tab::Doc(id);
+                if let Some(title) = self.docs.title(id)
+                    && !self.dock.shows(tab)
+                {
+                    self.notices.push(Notice {
+                        at: Instant::now(),
+                        text: format!("O mestre mostrou “{title}”."),
+                        good: true,
+                        open: Some(tab),
+                    });
+                    self.dock.open_behind(tab);
+                    self.unseen.insert(tab);
+                }
+            }
+            Event::Image { id, bytes } => {
+                self.board.images.arrived(ctx, id, bytes.clone());
+                self.docs.images.arrived(ctx, id, bytes);
+            }
+            Event::Scenes(list) => self.board.list = list,
+            Event::Board(update) => {
+                if let Some(id) = self.board.received(update)
+                    && !self.is_gm()
+                {
+                    let name = self.board.token_name(id).to_owned();
+                    self.good_notice(format!("É a sua vez, {name}."));
+                    let ask = egui::UserAttentionType::Informational;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(ask));
+                }
+            }
+            Event::Tile { map, index, bytes } => self.board.tile(ctx, map, index, bytes),
+            Event::Ping { at, name } => self.board.pinged(at, name),
+        }
+    }
+
+    /// O mestre respondeu às mudanças feitas fora da sala.
+    fn decided(&mut self, library: &mut Library, decision: Decision) {
+        let Session::Player { host, .. } = &self.session else {
+            return;
+        };
+        let Decision {
+            sheet,
+            draft,
+            accepted,
+            refused,
+        } = decision;
+        let waiting = library
+            .find(host, sheet)
+            .is_some_and(|l| l.draft.as_ref().is_some_and(|d| d.id == draft));
+        let copy = library.decided(host, sheet, draft, refused);
+        self.waiting.retain(|w| *w != sheet);
+        if !waiting {
+            return;
+        }
+        self.notice(match copy {
+            Err(e) => e.to_string(),
+            Ok(None) => {
+                self.good_notice("O mestre aceitou o que você mudou na ficha fora da sala.".into());
+                return;
+            }
+            Ok(Some(copy)) => format!(
+                "O mestre aceitou {accepted} e recusou {refused} das suas mudanças. Sua versão ficou em Minhas fichas como “{copy}”."
+            ),
+        });
+    }
+
+    /// Motivo do fim, quando o jogador nem chegou a entrar.
+    pub fn failed_to_join(&self) -> Option<&str> {
+        match &self.status {
+            Status::Ended(why) if !self.joined => Some(why),
+            _ => None,
+        }
+    }
+
+    fn is_gm(&self) -> bool {
+        self.you == PersonId::Gm
+    }
+
+    fn notice(&mut self, text: String) {
+        // Repetido só renova o que já está na tela.
+        self.notices.retain(|n| n.text != text);
+        self.notices.push(Notice {
+            at: Instant::now(),
+            text,
+            good: false,
+            open: None,
+        });
+    }
+
+    fn good_notice(&mut self, text: String) {
+        self.notice(text);
+        self.notices.last_mut().expect("acabou de entrar").good = true;
+    }
+
+    fn act(&mut self, action: Action) {
+        match &self.session {
+            Session::Host(host) => {
+                if let Err(e) = host.act(action) {
+                    self.notice(e.to_string());
+                }
+            }
+            Session::Player { session, .. } => session.act(action),
+        }
+    }
+
+    fn gm_act(&mut self, work: impl FnOnce(&HostSession) -> Result<(), GmError>) {
+        if let Session::Host(host) = &self.session
+            && let Err(e) = work(host)
+        {
+            self.notice(e.to_string());
+        }
+    }
+
+    fn connected(&self) -> bool {
+        self.is_gm() || self.status == Status::Connected
+    }
+
+    /// Devolve `true` quando a pessoa quer sair da sala.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        settings: &mut Settings,
+        library: &Library,
+    ) -> bool {
+        let width = ui.available_width();
+        let narrow = width < NARROW;
+        if narrow != self.was_narrow {
+            self.was_narrow = narrow;
+            self.left_open = !narrow;
+        }
+        let side = Frame::new().fill(t.surface).inner_margin(t.pad);
+        let bar = Margin::symmetric(t.pad as i8, t.gap as i8);
+        let leave = Panel::top("room-bar")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(t.surface).inner_margin(bar))
+            .show(ui, |ui| self.top_bar(ui, t, narrow))
+            .inner;
+        let (mut left, mut right) = (self.left_open, self.chat_open);
+        Panel::left("files")
+            .frame(side)
+            .default_size(220.0)
+            .size_range(170.0..=340.0)
+            .show_collapsible(ui, &mut left, |ui| self.left_panel(ui, t, library));
+        let widest = (ui.available_width() - 200.0).clamp(280.0, 560.0);
+        Panel::right("chat")
+            .frame(side)
+            .default_size(if narrow { 300.0 } else { 360.0 })
+            .size_range(280.0..=widest)
+            .show_collapsible(ui, &mut right, |ui| self.chat_panel(ui, t));
+        (self.left_open, self.chat_open) = (left, right);
+        self.unread &= !right;
+        CentralPanel::no_frame()
+            .frame(Frame::new().fill(t.bg))
+            .show(ui, |ui| {
+                self.show_notices(ui, t);
+                self.browser(ui, t, settings);
+            });
+        self.ask_remove(ui, t);
+        self.ask_new(ui, t);
+        leave
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, t: &Tokens, narrow: bool) -> bool {
+        let mut leave = false;
+        let line = ui.text_style_height(&TextStyle::Body) + ui.text_style_height(&TextStyle::Small);
+        let size = vec2(ui.available_width(), line.max(ui.spacing().interact_size.y));
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            let chat =
+                Btn::icon_only(Icon::PanelRight, "Conversa e dados").selected(self.chat_open);
+            let chat = chat.show(ui, t);
+            if self.unread {
+                let dot = chat.rect.right_top() + vec2(-space::XS, space::XS);
+                ui.painter().circle_filled(dot, space::XS, t.error);
+            }
+            if chat.clicked() {
+                self.chat_open = !self.chat_open;
+            }
+            if Btn::icon_only(Icon::Sliders, "Configurações")
+                .show(ui, t)
+                .clicked()
+            {
+                self.dock.open(Tab::Settings);
+            }
+            if self.is_gm()
+                && Btn::icon_only(Icon::People, "Jogadores")
+                    .show(ui, t)
+                    .clicked()
+            {
+                self.dock.open(Tab::Players);
+            }
+            if self.is_gm()
+                && Btn::icon_only(Icon::Shield, "Painel do mestre")
+                    .show(ui, t)
+                    .clicked()
+            {
+                self.dock.open(Tab::Party);
+            }
+            self.hosting_controls(ui, t, narrow);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                leave = Btn::icon_only(Icon::Back, "Sair da sala")
+                    .show(ui, t)
+                    .clicked();
+                let files = Btn::icon_only(Icon::PanelLeft, "Pessoas, documentos e fichas");
+                if files.selected(self.left_open).show(ui, t).clicked() {
+                    self.left_open = !self.left_open;
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    let name = if self.name.is_empty() {
+                        "Sala"
+                    } else {
+                        &self.name
+                    };
+                    ui.add(Label::new(bold(name)).truncate());
+                    self.status_label(ui, t);
+                });
+            });
+        });
+        leave
+    }
+
+    fn hosting_controls(&mut self, ui: &mut Ui, t: &Tokens, narrow: bool) {
+        let Session::Host(host) = &mut self.session else {
+            return;
+        };
+        match &self.status {
+            Status::Hosting { invite, .. } => {
+                let fresh = self
+                    .copied
+                    .and_then(|t| Duration::from_secs(2).checked_sub(t.elapsed()));
+                if let Some(left) = fresh {
+                    ui.ctx().request_repaint_after(left);
+                }
+                let (icon, label) = if fresh.is_some() {
+                    (Icon::Check, "Convite copiado")
+                } else {
+                    (Icon::Copy, "Copiar convite")
+                };
+                if Btn::new(Kind::Primary, label)
+                    .icon(icon)
+                    .show(ui, t)
+                    .clicked()
+                {
+                    ui.ctx().copy_text(invite.clone());
+                    self.copied = Some(Instant::now());
+                }
+                let label = "Fechar aos jogadores";
+                let close = if narrow {
+                    Btn::icon_only(Icon::Close, label)
+                } else {
+                    Btn::new(Kind::Ghost, label)
+                };
+                if close.show(ui, t).clicked() {
+                    host.go_offline();
+                }
+            }
+            Status::Local => {
+                if Btn::new(Kind::Primary, "Abrir aos jogadores")
+                    .show(ui, t)
+                    .clicked()
+                    && let Err(e) = host.go_online(NetMode::Internet)
+                {
+                    self.notice(e.to_string());
+                }
+            }
+            _ => {
+                if Btn::new(Kind::Secondary, "Cancelar").show(ui, t).clicked() {
+                    host.go_offline();
+                }
+            }
+        }
+    }
+
+    fn status_label(&self, ui: &mut Ui, t: &Tokens) {
+        let (text, color, on) = match &self.status {
+            Status::Local => ("Só neste computador".into(), t.muted, false),
+            Status::Starting => ("Abrindo a sala…".into(), t.warn, false),
+            Status::Hosting { relay: true, .. } => ("Aberta aos jogadores".into(), t.success, true),
+            Status::Hosting { relay: false, .. } => {
+                ("Aberta só na rede local".into(), t.warn, true)
+            }
+            Status::Connecting => ("Conectando…".into(), t.warn, false),
+            Status::Connected => ("Conectado".into(), t.success, true),
+            Status::Reconnecting { attempt } => {
+                (format!("Reconectando, tentativa {attempt}"), t.warn, false)
+            }
+            Status::Ended(_) => ("Desconectado".into(), t.error, false),
+        };
+        ui.horizontal(|ui| {
+            let side = ui.text_style_height(&TextStyle::Small);
+            let (rect, _) = ui.allocate_exact_size(vec2(space::S, side), Sense::hover());
+            // Cheio quando há ligação, só o contorno quando não há.
+            if on {
+                ui.painter().circle_filled(rect.center(), space::XS, color);
+            } else {
+                let ring = egui::Stroke::new(1.5, color);
+                ui.painter()
+                    .circle_stroke(rect.center(), space::XS - 1.0, ring);
+            }
+            ui.add(Label::new(RichText::new(text).small().color(t.muted)).truncate());
+        });
+    }
+
+    fn left_panel(&mut self, ui: &mut Ui, t: &Tokens, library: &Library) {
+        let cx = files::Context {
+            gm: self.is_gm(),
+            you: self.you,
+            people: &self.people,
+            docs: &self.docs,
+            sheets: &self.sheets,
+            dock: &self.dock,
+            library,
+            connected: self.connected(),
+        };
+        match self.files.show(ui, t, &cx) {
+            Some(Click::Open(tab)) => self.dock.open(tab),
+            Some(Click::Whisper(who)) => {
+                self.chat_open = true;
+                self.chat.whisper_to(who);
+            }
+            Some(Click::NewDoc { folder }) => self.new_doc = Some(NewDoc::new(folder)),
+            Some(Click::NewSheet) => self.new_sheet = Some(NewSheet::new()),
+            Some(Click::Bring(at)) => {
+                if let Some(local) = library.sheets.get(at) {
+                    self.expecting = Some(Instant::now());
+                    self.act(Action::BringSheet {
+                        sheet: local.shown(),
+                        template: local.template.source.clone(),
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn ask_new(&mut self, ui: &Ui, t: &Tokens) {
+        if let (Some(new), Session::Host(host)) = (&mut self.new_doc, &self.session)
+            && let Some(answer) = new.show(ui, t, host)
+        {
+            self.new_doc = None;
+            if let Some(id) = answer {
+                self.docs.edit(id);
+                self.dock.open(Tab::Doc(id));
+            }
+        }
+        let people = self.is_gm().then_some(self.people.as_slice());
+        if let Some(new) = &mut self.new_sheet
+            && let Some(answer) = new.show(ui.ctx(), t, &self.sheets.offered, people)
+        {
+            self.new_sheet = None;
+            if let Some(wanted) = answer {
+                self.expecting = Some(Instant::now());
+                self.act(Action::NewSheet {
+                    template: wanted.template,
+                    name: wanted.name,
+                    owner: wanted.owner,
+                });
+            }
+        }
+    }
+
+    fn requests(&mut self, requests: Vec<Request>) {
+        for request in requests {
+            match request {
+                Request::Act(action) => {
+                    let rolled = matches!(action, Action::RollSheet { .. });
+                    self.act(action);
+                    // O resultado sai na conversa.
+                    self.chat_open |= rolled;
+                }
+                Request::Assign(id, owner) => {
+                    self.gm_act(|h| h.table(|t| t.assign_sheet(id, owner)))
+                }
+                Request::Delete(id) => self.gm_act(|h| h.table(|t| t.delete_sheet(id))),
+                Request::Decide(id, draft, accept) => {
+                    self.gm_act(|h| h.table(|t| t.decide(id, draft, &accept).map(|_| ())));
+                }
+                Request::Open(id) => self.dock.open(Tab::Sheet(id)),
+            }
+        }
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        if let Some(answer) = self.exporting.as_ref().and_then(Picker::answer) {
+            self.exporting = None;
+            if let (Some(path), Session::Host(host)) = (answer, &self.session) {
+                self.docs.flush(host, true);
+                self.export(ctx, path);
+            }
+        }
+        if let Some(done) = &self.saving_copy
+            && let Ok(result) = done.try_recv()
+        {
+            self.saving_copy = None;
+            match result {
+                Ok(()) => self.good_notice("A cópia da sala foi salva e conferida.".into()),
+                Err(e) => self.notice(format!("A cópia da sala não foi salva. {e}")),
+            }
+        }
+    }
+
+    fn export(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let Session::Host(host) = &self.session else {
+            return;
+        };
+        let (tx, rx) = channel();
+        let save = host.exporter();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(save(&path).map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+        self.saving_copy = Some(rx);
+    }
+
+    /// Parte das configurações que só existe com uma sala aberta pelo mestre.
+    fn room_copy(&mut self, ui: &mut Ui, t: &Tokens) {
+        ui.label(bold("Cópia da sala"));
+        let text = "Um arquivo só, com conversa, documentos, cenas, mapas, imagens e fichas. Para usar em outro computador, escolha “Importar sala” na tela inicial. Guarde bem: ele também leva a chave do convite.";
+        ui.add(Label::new(RichText::new(text).color(t.muted)).wrap());
+        let busy = self.exporting.is_some() || self.saving_copy.is_some();
+        let label = if self.saving_copy.is_some() {
+            "Salvando…"
+        } else {
+            "Salvar cópia da sala"
+        };
+        let save = Btn::new(Kind::Secondary, label).enabled(!busy);
+        if save.show(ui, t).clicked() && !busy {
+            let today = chrono::Local::now().format("%Y-%m-%d");
+            let name = format!("{} {today}.{EXPORT_EXTENSION}", file_name(&self.name));
+            self.exporting = Some(Picker::new(
+                ui.ctx(),
+                Ask::Save(name),
+                "Salvar cópia da sala",
+                "Sala do MoonLight-RPG",
+                "*.moonlight",
+            ));
+        }
+        ui.add_space(space::L);
+    }
+
+    fn chat_panel(&mut self, ui: &mut Ui, t: &Tokens) {
+        let viewer = Viewer {
+            you: self.you,
+            people: &self.people,
+            connected: self.connected(),
+        };
+        match self.chat.show(ui, t, &viewer) {
+            Some(ChatAction::Send(action)) => self.act(action),
+            Some(ChatAction::LoadOlder(before)) => {
+                if let Session::Host(host) = &self.session {
+                    match host.older(before) {
+                        Ok((start, entries)) => self.chat.prepend(start, entries),
+                        Err(e) => self.notice(e.to_string()),
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Avisos flutuam embaixo do centro, visíveis com qualquer painel recolhido.
+    fn show_notices(&mut self, ui: &Ui, t: &Tokens) {
+        let now = Instant::now();
+        self.notices.retain(|n| now - n.at < NOTICE_TIME);
+        let Some(first) = self.notices.first().map(|n| n.at) else {
+            return;
+        };
+        ui.ctx()
+            .request_repaint_after(NOTICE_TIME.saturating_sub(now - first));
+        let area = ui.max_rect();
+        // Com o mapa à vista, os avisos ficam acima da barra de cenas.
+        let map = self
+            .dock
+            .panes()
+            .iter()
+            .any(|p| p.shown() == Some(Tab::Scene));
+        let lift = if map { 100.0 } else { space::L };
+        let mut closed = None;
+        let mut open = None;
+        Area::new(Id::unique("notices"))
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(area.center_bottom() - vec2(0.0, lift))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(DIALOG.min(area.width() - space::XL));
+                for (i, notice) in self.notices.iter().enumerate() {
+                    let frame = t.raised_frame().shadow(ui.visuals().popup_shadow);
+                    frame.show(ui, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if Btn::icon_only(Icon::Close, "Fechar aviso")
+                                .show(ui, t)
+                                .clicked()
+                            {
+                                closed = Some(i);
+                            }
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.add_space(space::XS);
+                                match notice.open {
+                                    None if notice.good => {
+                                        message(ui, Icon::Check, t.success, &notice.text);
+                                    }
+                                    None => message(ui, Icon::Alert, t.warn, &notice.text),
+                                    Some(tab) => {
+                                        message(ui, Icon::Document, t.accent_text, &notice.text);
+                                        let label = "Abrir agora";
+                                        let go = Btn::new(Kind::Secondary, label).show(ui, t);
+                                        if go.clicked() {
+                                            open = Some(tab);
+                                            closed = Some(i);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        if let Some(tab) = open {
+            self.dock.open(tab);
+        }
+        if let Some(i) = closed {
+            self.notices.remove(i);
+        }
+    }
+
+    fn browser(&mut self, ui: &mut Ui, t: &Tokens, settings: &mut Settings) {
+        let area = ui.max_rect();
+        let mut places = Vec::new();
+        let mut root = std::mem::replace(&mut self.dock.root, Dock::default().root);
+        arrange(ui, t, &mut root, area, Id::unique("dock"), &mut places);
+        self.dock.root = root;
+        // Clicar em qualquer ponto de uma divisão a torna a atual.
+        let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
+        if let Some(at) = pressed.flatten()
+            && ui.ctx().layer_id_at(at) == Some(ui.layer_id())
+            && let Some((pane, _)) = places.iter().find(|(_, r)| r.contains(at))
+        {
+            self.dock.focused = *pane;
+        }
+        let mut drop = None;
+        for (id, rect) in &places {
+            let Some(pane) = self.dock.panes().into_iter().find(|p| p.id == *id).cloned() else {
+                continue;
+            };
+            let builder = UiBuilder::new().max_rect(*rect).id_salt(("pane", id));
+            ui.scope_builder(builder, |ui| {
+                ui.shrink_clip_rect(*rect);
+                let strip = Panel::top("tabs")
+                    .show_separator_line(false)
+                    .frame(Frame::new().fill(t.raised).inner_margin(Margin {
+                        left: space::S as i8,
+                        right: space::S as i8,
+                        top: space::XS as i8,
+                        bottom: 0,
+                    }))
+                    .show(ui, |ui| self.tab_strip(ui, t, &pane));
+                drop = drop.or(strip.inner);
+                let body = ui.available_rect_before_wrap();
+                // O mapa vai de borda a borda.
+                let margin = match pane.shown() {
+                    Some(Tab::Scene) => 0.0,
+                    _ => t.pad + space::XS,
+                };
+                CentralPanel::no_frame()
+                    .frame(Frame::new().inner_margin(margin))
+                    .show(ui, |ui| {
+                        if let Status::Ended(why) = &self.status {
+                            message(ui, Icon::Alert, t.error, bold(why).color(t.error));
+                        }
+                        if let Some(tab) = pane.shown() {
+                            ui.push_id(tab, |ui| self.content(ui, t, tab, settings));
+                        }
+                    });
+                drop = drop.or_else(|| self.drop_on_body(ui, t, &pane, body));
+            });
+        }
+        self.finish_drag(ui, t, drop);
+    }
+
+    fn content(&mut self, ui: &mut Ui, t: &Tokens, tab: Tab, settings: &mut Settings) {
+        self.unseen.remove(&tab);
+        match tab {
+            Tab::Scene => self.scene_tab(ui, t),
+            Tab::Combat | Tab::Encounters | Tab::Library | Tab::Monster(_) | Tab::Spell(_) => {
+                let cx = board::Context {
+                    host: match &self.session {
+                        Session::Host(host) => Some(host),
+                        Session::Player { .. } => None,
+                    },
+                    people: &self.people,
+                    sheets: &self.sheets,
+                    connected: self.is_gm() || self.status == Status::Connected,
+                };
+                let (extras, board) = (&mut self.extras, &mut self.board);
+                let asks = match tab {
+                    Tab::Combat => extras.combat(ui, t, board, &cx),
+                    Tab::Encounters if cx.host.is_some() => extras.encounters(ui, t, board, &cx),
+                    Tab::Library => extras.library(ui, t, board, &cx),
+                    _ => extras.entry(ui, t, tab, board, &cx),
+                };
+                self.board_asks(asks);
+            }
+            Tab::Players if self.is_gm() => self.players_tab(ui, t),
+            Tab::Settings => {
+                let gm = self.is_gm();
+                settings_view::show_with(ui, t, settings, |ui| {
+                    if gm {
+                        self.room_copy(ui, t);
+                    }
+                });
+            }
+            Tab::Doc(id) => {
+                let cx = documents::Context {
+                    host: match &self.session {
+                        Session::Host(host) => Some(host),
+                        Session::Player { .. } => None,
+                    },
+                    people: &self.people,
+                };
+                let out = self.docs.show(ui, t, id, &cx);
+                if let Some(id) = out.open {
+                    self.dock.open(Tab::Doc(id));
+                }
+                if let Some(text) = out.notice {
+                    self.notice(text);
+                }
+                if out.shown {
+                    let text = "O documento abriu em uma aba nova para os jogadores.";
+                    self.good_notice(text.into());
+                }
+            }
+            Tab::Sheet(_) | Tab::Party | Tab::Players => {
+                let gm = self.is_gm();
+                let mut mode = self.chat.mode;
+                let mut cx = sheets::Context {
+                    gm,
+                    connected: self.connected(),
+                    people: &self.people,
+                    mode: &mut mode,
+                    secret: gm && self.chat.secret,
+                    waiting: &self.waiting,
+                };
+                let requests = match tab {
+                    Tab::Sheet(id) => self.sheets.show(ui, t, id, &mut cx),
+                    Tab::Party if gm => self.sheets.party(ui, t, &mut cx),
+                    _ => Vec::new(),
+                };
+                self.chat.mode = mode;
+                self.requests(requests);
+            }
+        }
+    }
+
+    fn board_asks(&mut self, asks: Vec<BoardAsk>) {
+        for ask in asks {
+            match ask {
+                BoardAsk::Act(action) => self.act(action),
+                BoardAsk::Open(tab) => self.dock.open(tab),
+                BoardAsk::Beside(tab) => self.dock.open_beside(tab),
+                BoardAsk::Notice(text) => self.notice(text),
+                BoardAsk::Good(text) => self.good_notice(text),
+            }
+        }
+    }
+
+    fn tab_title(&self, tab: Tab) -> String {
+        match tab {
+            Tab::Scene => "Cena principal".into(),
+            Tab::Party => "Painel do mestre".into(),
+            Tab::Combat => "Combate".into(),
+            Tab::Encounters => "Encontros".into(),
+            Tab::Library if self.is_gm() => "Monstros e magias".into(),
+            Tab::Library => "Magias".into(),
+            Tab::Monster(_) | Tab::Spell(_) => combat::entry_name(tab).unwrap_or("Vazio").into(),
+            Tab::Players => "Jogadores".into(),
+            Tab::Settings => "Configurações".into(),
+            Tab::Doc(id) => self.docs.title(id).unwrap_or("Documento").into(),
+            Tab::Sheet(id) => self.sheets.name(id).unwrap_or("Ficha").into(),
+        }
+    }
+
+    fn tab_strip(&mut self, ui: &mut Ui, t: &Tokens, pane: &Pane) -> Option<Drop> {
+        let height = ui.spacing().interact_size.y + space::XS;
+        let mut rects = Vec::new();
+        let mut strip = Rect::NOTHING;
+        let mut command = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let room = ui.available_width() - height - space::S;
+            let count = pane.tabs.len() as f32;
+            let width = (room / count - 2.0).clamp(TAB_LEAST, TAB_WIDTH);
+            let tabs = ScrollArea::horizontal()
+                .max_width(room)
+                .auto_shrink([true, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            let shown = tabs.show(ui, |ui| {
+                for (i, tab) in pane.tabs.iter().copied().enumerate() {
+                    let look = TabLook {
+                        name: self.tab_title(tab),
+                        icon: tab_icon(tab),
+                        active: pane.active == i,
+                        focused: self.dock.focused == pane.id,
+                        unseen: self.unseen.contains(&tab),
+                        closable: tab != Tab::Scene,
+                    };
+                    let shown = ui.push_id(tab, |ui| {
+                        let (response, click) = browser_tab(ui, t, &look, vec2(width, height));
+                        if click.is_some() {
+                            command = click.map(|c| (tab, c));
+                        }
+                        if response.drag_started() && look.closable {
+                            self.dragging = Some(tab);
+                        }
+                        if look.closable {
+                            response.context_menu(|ui| {
+                                if let Some(c) = self.tab_menu(ui, t, tab, pane.id) {
+                                    command = Some((tab, c));
+                                    ui.close();
+                                }
+                            });
+                        }
+                        response.rect
+                    });
+                    rects.push(shown.inner);
+                }
+            });
+            strip = shown.inner_rect;
+            let new = Btn::icon_only(Icon::Plus, "Abrir aba").show(ui, t);
+            Popup::menu(&new).show(|ui| {
+                if let Some(id) = self.new_menu(ui, t) {
+                    self.dock.focused = pane.id;
+                    self.dock.open(id);
+                }
+            });
+            strip.max.x = ui.max_rect().right();
+        });
+        match command {
+            Some((tab, TabClick::Select)) => {
+                let at = pane.tabs.iter().position(|t| *t == tab).unwrap_or(0);
+                self.dock.select(pane.id, at);
+            }
+            Some((tab, TabClick::Close)) => self.dock.close(tab),
+            Some((tab, TabClick::Split(side))) => self.dock.split(tab, pane.id, side),
+            None => {}
+        }
+        self.dragging?;
+        let at = ui
+            .ctx()
+            .pointer_interact_pos()
+            .filter(|p| strip.contains(*p))?;
+        let index = rects.iter().filter(|r| r.center().x < at.x).count().max(
+            // Nada passa na frente da Cena principal.
+            usize::from(pane.tabs.first() == Some(&Tab::Scene)),
+        );
+        let x = rects.get(index).map_or_else(
+            || rects.last().map_or(strip.left(), |r| r.right()),
+            |r| r.left(),
+        );
+        ui.painter().vline(
+            x,
+            strip.y_range(),
+            Stroke::new(line::STRONG + 1.0, t.accent_text),
+        );
+        Some(Drop::Strip(pane.id, index))
+    }
+
+    /// Mesmo que arrastar, para quem usa teclado ou prefere o menu.
+    fn tab_menu(&self, ui: &mut Ui, t: &Tokens, tab: Tab, pane: u32) -> Option<TabClick> {
+        let can = self.dock.can_split(tab, pane);
+        for (label, click) in [
+            ("Dividir à direita", TabClick::Split(Side::Right)),
+            ("Dividir abaixo", TabClick::Split(Side::Bottom)),
+            ("Fechar aba", TabClick::Close),
+        ] {
+            let enabled = can || click == TabClick::Close;
+            let item = Btn::new(Kind::Ghost, label).enabled(enabled);
+            if item.show(ui, t).clicked() && enabled {
+                return Some(click);
+            }
+        }
+        None
+    }
+
+    fn new_menu(&mut self, ui: &mut Ui, t: &Tokens) -> Option<Tab> {
+        let mut open = None;
+        let item = |ui: &mut Ui, icon, label: &str| {
+            Btn::new(Kind::Ghost, label)
+                .icon(icon)
+                .show(ui, t)
+                .clicked()
+        };
+        if self.is_gm() && item(ui, Icon::Document, "Novo documento") {
+            self.new_doc = Some(NewDoc::new(String::new()));
+            ui.close();
+        }
+        if self.connected() && item(ui, Icon::Person, "Nova ficha") {
+            self.new_sheet = Some(NewSheet::new());
+            ui.close();
+        }
+        for tab in [
+            Tab::Combat,
+            Tab::Encounters,
+            Tab::Library,
+            Tab::Party,
+            Tab::Players,
+            Tab::Settings,
+        ] {
+            let open_to_all = matches!(tab, Tab::Combat | Tab::Library | Tab::Settings);
+            if !open_to_all && !self.is_gm() {
+                continue;
+            }
+            let title = self.tab_title(tab);
+            if item(ui, tab_icon(tab), &title) {
+                open = Some(tab);
+                ui.close();
+            }
+        }
+        open
+    }
+
+    fn drop_on_body(&self, ui: &Ui, t: &Tokens, pane: &Pane, body: Rect) -> Option<Drop> {
+        let tab = self.dragging?;
+        let at = ui
+            .ctx()
+            .pointer_interact_pos()
+            .filter(|p| body.contains(*p))?;
+        let rel = (at - body.min) / body.size();
+        let sides = [
+            (rel.x, Side::Left),
+            (1.0 - rel.x, Side::Right),
+            (rel.y, Side::Top),
+            (1.0 - rel.y, Side::Bottom),
+        ];
+        let (near, side) = sides
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("há quatro lados");
+        let beside = matches!(side, Side::Left | Side::Right);
+        let fits = if beside {
+            body.width() >= 2.0 * PANE_LEAST.x
+        } else {
+            body.height() >= 2.0 * PANE_LEAST.y
+        };
+        let split = near < 0.28 && fits && self.dock.can_split(tab, pane.id);
+        let mut area = body;
+        if split {
+            match side {
+                Side::Left => area.max.x = body.center().x,
+                Side::Right => area.min.x = body.center().x,
+                Side::Top => area.max.y = body.center().y,
+                Side::Bottom => area.min.y = body.center().y,
+            }
+        }
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            Order::Foreground,
+            Id::unique("drop-area"),
+        ));
+        let area = area.shrink(space::XS);
+        painter.rect_filled(area, radius::M, t.accent_text.gamma_multiply(0.18));
+        let edge = Stroke::new(line::STRONG, t.accent_text);
+        painter.rect_stroke(area, radius::M, edge, StrokeKind::Inside);
+        Some(if split {
+            Drop::Split(pane.id, side)
+        } else {
+            Drop::Strip(pane.id, pane.tabs.len())
+        })
+    }
+
+    fn finish_drag(&mut self, ui: &Ui, t: &Tokens, drop: Option<Drop>) {
+        let Some(tab) = self.dragging else { return };
+        let ctx = ui.ctx();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.dragging = None;
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            if let Some(at) = ctx.pointer_interact_pos() {
+                Area::new(Id::unique("dragged-tab"))
+                    .order(Order::Tooltip)
+                    .interactable(false)
+                    .fixed_pos(at + vec2(space::M, space::M))
+                    .show(ctx, |ui| {
+                        let frame = t.raised_frame().shadow(ui.visuals().popup_shadow);
+                        frame.show(ui, |ui| ui.label(self.tab_title(tab)));
+                    });
+            }
+            return;
+        }
+        self.dragging = None;
+        match drop {
+            Some(Drop::Strip(pane, at)) => self.dock.move_to(tab, pane, at),
+            Some(Drop::Split(pane, side)) => self.dock.split(tab, pane, side),
+            None => {}
+        }
+    }
+
+    fn scene_tab(&mut self, ui: &mut Ui, t: &Tokens) {
+        if self.is_gm() || self.board.scene.is_some() {
+            let cx = board::Context {
+                host: match &self.session {
+                    Session::Host(host) => Some(host),
+                    Session::Player { .. } => None,
+                },
+                people: &self.people,
+                sheets: &self.sheets,
+                connected: self.is_gm() || self.status == Status::Connected,
+            };
+            let asks = self.board.show(ui, t, &cx);
+            self.board_asks(asks);
+        }
+        if self.board.scene.is_none() {
+            let margin = Frame::new().inner_margin(t.pad + space::XS);
+            margin.show(ui, |ui| self.before_the_scene(ui, t));
+        }
+    }
+
+    /// Enquanto não há mapa, o centro mostra o que falta para começar a jogar.
+    fn before_the_scene(&mut self, ui: &mut Ui, t: &Tokens) {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.add_space((ui.available_height() * 0.14).min(160.0));
+            if !self.is_gm() {
+                empty_state(
+                    ui,
+                    t,
+                    Icon::Moon,
+                    "O mestre ainda não abriu uma cena",
+                    "Enquanto isso, converse e role os dados ao lado.",
+                );
+                return;
+            }
+            let hosting = matches!(self.status, Status::Hosting { .. });
+            let players = self.people.iter().filter(|p| p.id != PersonId::Gm);
+            let online = players.clone().filter(|p| p.online).count();
+            let steps = [
+                (
+                    hosting,
+                    "Abra a sala",
+                    "Use “Abrir aos jogadores”, no alto da janela.",
+                ),
+                (
+                    players.count() > 0,
+                    "Envie o convite",
+                    "Copie o convite e mande para cada jogador.",
+                ),
+                (
+                    online > 0,
+                    "Espere a mesa encher",
+                    "Quem entrar aparece em “Na mesa”.",
+                ),
+            ];
+            let width = DIALOG.min(ui.available_width());
+            let left = (ui.available_width() - width) / 2.0;
+            ui.horizontal_top(|ui| {
+                ui.add_space(left);
+                ui.vertical(|ui| {
+                    ui.set_width(width - space::S);
+                    let ready = steps.iter().all(|(done, ..)| *done);
+                    let heading = if ready {
+                        "Tudo pronto para jogar"
+                    } else {
+                        "Prepare a mesa"
+                    };
+                    ui.label(title(heading));
+                    ui.add_space(space::S);
+                    for (done, name, detail) in steps {
+                        ui.horizontal_top(|ui| {
+                            if done {
+                                inline_icon(ui, Icon::Check, t.success);
+                            } else {
+                                let side = ui.text_style_height(&TextStyle::Body).round();
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                                let ring = egui::Stroke::new(1.5, t.muted);
+                                ui.painter().circle_stroke(rect.center(), side * 0.3, ring);
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(bold(name));
+                                ui.add(Label::new(RichText::new(detail).color(t.muted)).wrap());
+                            });
+                        });
+                        ui.add_space(space::XS);
+                    }
+                    ui.add_space(space::S);
+                    self.board.new_scene_button(ui, t);
+                });
+            });
+        });
+    }
+
+    fn players_tab(&mut self, ui: &mut Ui, t: &Tokens) {
+        let players: Vec<_> = self
+            .people
+            .iter()
+            .filter_map(|p| match p.id {
+                PersonId::Player(id) => Some((id, p.clone())),
+                PersonId::Gm => None,
+            })
+            .collect();
+        let mut action = None;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width(COLUMN.min(ui.available_width()));
+            ui.label(title("Jogadores"));
+            if players.is_empty() {
+                let text =
+                    "Ninguém entrou nesta sala ainda. Copie o convite e envie aos jogadores.";
+                ui.label(RichText::new(text).color(t.muted));
+            }
+            for (id, person) in &players {
+                ui.push_id(id, |ui| {
+                    let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                    let row = Layout::right_to_left(Align::Center);
+                    ui.allocate_ui_with_layout(size, row, |ui| {
+                        if person.removed {
+                            let again = Btn::new(Kind::Secondary, "Permitir de novo");
+                            if again.show(ui, t).clicked() {
+                                action = Some(Action::Readmit(*id));
+                            }
+                        } else if Btn::new(Kind::Ghost, "Remover").show(ui, t).clicked() {
+                            self.removing = Some((*id, person.name.clone()));
+                        }
+                        let (text, color) = match (person.removed, person.online) {
+                            (true, _) => ("Removido", t.error),
+                            (_, true) => ("Conectado", t.success),
+                            _ => ("Ausente", t.muted),
+                        };
+                        ui.label(RichText::new(text).color(color));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let side = ui.spacing().interact_size.y;
+                            avatar(ui, t, &person.name, false, side);
+                            ui.add(Label::new(&person.name).truncate());
+                        });
+                    });
+                });
+            }
+            ui.add_space(space::XL);
+            ui.label(bold("Convite"));
+            let text =
+                "Se o convite vazou, troque por um novo. Quem já entrou continua podendo entrar.";
+            ui.label(RichText::new(text).color(t.muted));
+            if Btn::new(Kind::Secondary, "Trocar convite")
+                .show(ui, t)
+                .clicked()
+            {
+                action = Some(Action::RenewInvite);
+                self.good_notice("O convite antigo não vale mais para novos jogadores.".into());
+            }
+        });
+        if let Some(action) = action {
+            self.act(action);
+        }
+    }
+
+    fn ask_remove(&mut self, ui: &Ui, t: &Tokens) {
+        let Some((id, name)) = self.removing.clone() else {
+            return;
+        };
+        let title = format!("Remover {name}?");
+        let detail = "A pessoa sai da sala e não consegue voltar até você permitir de novo.";
+        match confirm(ui.ctx(), t, &title, detail, "Remover") {
+            Some(true) => {
+                self.act(Action::Remove(id));
+                self.removing = None;
+            }
+            Some(false) => self.removing = None,
+            None => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TabClick {
+    Select,
+    Close,
+    Split(Side),
+}
+
+fn tab_icon(tab: Tab) -> Icon {
+    match tab {
+        Tab::Scene => Icon::Map,
+        Tab::Party => Icon::Shield,
+        Tab::Combat => Icon::Swords,
+        Tab::Encounters => Icon::Group,
+        Tab::Library | Tab::Monster(_) | Tab::Spell(_) => Icon::Book,
+        Tab::Players => Icon::People,
+        Tab::Settings => Icon::Sliders,
+        Tab::Doc(_) => Icon::Document,
+        Tab::Sheet(_) => Icon::Person,
+    }
+}
+
+/// Divide a área entre as divisões e desenha as alças entre elas.
+fn arrange(ui: &Ui, t: &Tokens, node: &mut Node, area: Rect, id: Id, out: &mut Vec<(u32, Rect)>) {
+    let (beside, ratio, first, second) = match node {
+        Node::Pane(pane) => {
+            out.push((pane.id, area));
+            return;
+        }
+        Node::Split {
+            beside,
+            ratio,
+            first,
+            second,
+        } => (*beside, ratio, first, second),
+    };
+    let (length, least) = if beside {
+        (area.width(), PANE_LEAST.x)
+    } else {
+        (area.height(), PANE_LEAST.y)
+    };
+    // Sem espaço para as duas, cada uma fica com metade.
+    let edge = (least / length.max(1.0)).min(0.5);
+    let at = length * ratio.clamp(edge, 1.0 - edge);
+    let (mut one, mut two, mut handle) = (area, area, area);
+    if beside {
+        let x = area.left() + at;
+        (one.max.x, two.min.x) = (x - DIVIDER / 2.0, x + DIVIDER / 2.0);
+        (handle.min.x, handle.max.x) = (one.max.x, two.min.x);
+    } else {
+        let y = area.top() + at;
+        (one.max.y, two.min.y) = (y - DIVIDER / 2.0, y + DIVIDER / 2.0);
+        (handle.min.y, handle.max.y) = (one.max.y, two.min.y);
+    }
+    let cursor = if beside {
+        CursorIcon::ResizeHorizontal
+    } else {
+        CursorIcon::ResizeVertical
+    };
+    let response = ui
+        .interact(handle, id, Sense::drag())
+        .on_hover_cursor(cursor);
+    let hot = response.hovered() || response.dragged();
+    ui.painter()
+        .rect_filled(handle, 0.0, if hot { t.accent_text } else { t.raised });
+    if let Some(pointer) = response
+        .interact_pointer_pos()
+        .filter(|_| response.dragged())
+    {
+        let moved = if beside {
+            pointer.x - area.left()
+        } else {
+            pointer.y - area.top()
+        };
+        *ratio = (moved / length.max(1.0)).clamp(edge, 1.0 - edge);
+    }
+    arrange(ui, t, first, one, id.with(1), out);
+    arrange(ui, t, second, two, id.with(2), out);
+}
+
+struct TabLook {
+    name: String,
+    icon: Icon,
+    active: bool,
+    focused: bool,
+    unseen: bool,
+    closable: bool,
+}
+
+/// Aba com cantos arredondados em cima; a ativa se funde com a página.
+fn browser_tab(
+    ui: &mut Ui,
+    t: &Tokens,
+    look: &TabLook,
+    size: Vec2,
+) -> (egui::Response, Option<TabClick>) {
+    let sense = if look.closable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let TabLook {
+        name,
+        active,
+        closable,
+        ..
+    } = look;
+    let (active, closable) = (*active, *closable);
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, name));
+    let warm =
+        ui.ctx()
+            .animate_bool_with_time(response.id, response.hovered(), ui.style().animation_time);
+    let fill = if active {
+        t.bg
+    } else {
+        t.raised.lerp_to_gamma(t.hover, warm)
+    };
+    let corner = radius::M as u8;
+    let corners = CornerRadius {
+        nw: corner,
+        ne: corner,
+        sw: 0,
+        se: 0,
+    };
+    ui.painter().rect_filled(rect, corners, fill);
+    focus_ring(ui, t, rect.shrink(2.0), &response);
+
+    let side = rect.height() - space::S;
+    let icon = ui.text_style_height(&TextStyle::Body).round();
+    let mark = Rect::from_center_size(
+        pos2(rect.left() + space::S + icon / 2.0, rect.center().y),
+        vec2(icon, icon),
+    );
+    let ink = if active && look.focused {
+        t.accent_text
+    } else {
+        t.muted
+    };
+    icons::paint(ui.painter(), mark, look.icon, ink);
+    if look.unseen {
+        ui.painter()
+            .circle_filled(mark.right_top(), space::XS, t.error);
+    }
+    let end = rect.right() - if closable { side } else { space::S };
+    let text = Rect::from_min_max(
+        pos2(mark.right() + space::S, rect.top()),
+        pos2(end.max(mark.right() + space::S), rect.bottom()),
+    );
+    if text.width() > space::XL {
+        let label = if active {
+            bold(name).color(t.text)
+        } else {
+            RichText::new(name).color(t.muted)
+        };
+        let layout = Layout::left_to_right(Align::Center);
+        ui.scope_builder(UiBuilder::new().max_rect(text).layout(layout), |ui| {
+            ui.add(Label::new(label).truncate().selectable(false));
+        });
+    }
+    let mut close = response.middle_clicked() && closable;
+    if closable {
+        let area = Rect::from_min_max(pos2(end, rect.top()), rect.max);
+        let layout = Layout::centered_and_justified(egui::Direction::LeftToRight);
+        ui.scope_builder(UiBuilder::new().max_rect(area).layout(layout), |ui| {
+            ui.spacing_mut().interact_size.y = side - space::S;
+            let label = format!("Fechar {name}");
+            close |= Btn::icon_only(Icon::Close, &label).show(ui, t).clicked();
+        });
+    }
+    let click = if close {
+        Some(TabClick::Close)
+    } else {
+        response.clicked().then_some(TabClick::Select)
+    };
+    (response.on_hover_text(name), click)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use eframe::egui::{Event as Input, Modifiers, PointerButton, Pos2, RawInput};
+    use moonlight_core::{
+        scene::{AreaKind, Pt},
+        sheet::catalog::Catalog,
+        srd::srd,
+        table::{GmError, Table},
+    };
+
+    use crate::board::{Brush, Tool};
+
+    use super::*;
+
+    struct Screen {
+        room: Room,
+        ctx: egui::Context,
+        settings: Settings,
+        library: Library,
+        at: Pos2,
+    }
+
+    impl Room {
+        fn gm<T>(&mut self, work: impl FnOnce(&mut Table) -> Result<T, GmError>) -> T {
+            match &self.session {
+                Session::Host(host) => host.table(work).unwrap(),
+                Session::Player { .. } => panic!("não é a sala do mestre"),
+            }
+        }
+    }
+
+    impl Screen {
+        /// Desenha um quadro da sala com estes eventos.
+        fn frame(&mut self, events: Vec<Input>) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 780.0))),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            self.room.poll(&ctx, &mut self.library);
+            let t = self.settings.light.tokens();
+            let mut out = ctx.run_ui(input, |ui| {
+                self.room.show(ui, &t, &mut self.settings, &self.library);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn go(&mut self, to: Pos2) {
+            self.at = to;
+            self.frame(vec![Input::PointerMoved(to)]);
+        }
+
+        fn button(&mut self, pressed: bool) {
+            self.frame(vec![Input::PointerButton {
+                pos: self.at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.go(from);
+            self.button(true);
+            for step in 1..=5 {
+                self.go(from.lerp(to, step as f32 / 5.0));
+            }
+            self.button(false);
+            self.frame(Vec::new());
+        }
+
+        fn key(&mut self, key: egui::Key, modifiers: Modifiers) {
+            for pressed in [true, false] {
+                self.frame(vec![
+                    Input::ModifiersChanged(modifiers),
+                    Input::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    },
+                ]);
+            }
+            self.frame(vec![Input::ModifiersChanged(Modifiers::NONE)]);
+        }
+
+        fn panes(&self) -> Vec<Vec<Tab>> {
+            let panes = self.room.dock.panes();
+            panes.into_iter().map(|p| p.tabs.clone()).collect()
+        }
+    }
+
+    fn screen(dir: &std::path::Path, rt: &tokio::runtime::Runtime) -> Screen {
+        let (session, events) = HostSession::create(
+            dir,
+            "Mina",
+            Arc::new(Catalog::built_in()),
+            rt.handle().clone(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        crate::design::apply(&ctx, &settings);
+        Screen {
+            room: Room::host(session, events, &settings),
+            ctx,
+            settings,
+            library: Library::load(&dir.join("fichas")),
+            at: Pos2::ZERO,
+        }
+    }
+
+    #[test]
+    fn using_the_map_with_the_mouse() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let scene = screen.room.gm(|t| t.new_scene("Ponte"));
+        let goblin = srd().monsters.iter().find(|m| m.name == "Goblin Warrior");
+        let seed = goblin.unwrap().seed(1);
+        let at = Pt::new(1435, 1085);
+        let ids = screen.room.gm(|t| t.add_tokens(scene, &[seed], at, false));
+        for _ in 0..4 {
+            screen.frame(Vec::new());
+        }
+        let place = |screen: &Screen| screen.room.board.tokens[&ids[0]].at;
+        let start = place(&screen);
+        let spot = |screen: &Screen, p: Pt| screen.room.board.on_screen(p).unwrap();
+
+        // Arrasta o token três casas para o lado.
+        let side = screen.room.board.scene.as_ref().unwrap().grid.side() as i32;
+        let end = Pt::new(start.x + 3 * side, start.y);
+        screen.drag(spot(&screen, start), spot(&screen, end));
+        screen.frame(Vec::new());
+        assert_eq!(place(&screen), end);
+        assert!(screen.room.board.selected.contains(&ids[0]));
+
+        // A seta anda uma casa, e o desfazer volta.
+        screen.key(egui::Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(place(&screen), Pt::new(end.x, end.y + side));
+        screen.key(egui::Key::Z, Modifiers::COMMAND);
+        assert_eq!(place(&screen), end);
+
+        // Arrastar o fundo anda com o mapa sem mexer no token.
+        let empty = spot(&screen, Pt::new(end.x - 4 * side, end.y + 2 * side));
+        let before = spot(&screen, end);
+        screen.drag(empty, empty + vec2(60.0, 0.0));
+        assert!(spot(&screen, end).x > before.x + 40.0);
+        assert_eq!(place(&screen), end);
+
+        // A roda aproxima sem tirar do lugar o que está sob o ponteiro.
+        let under = spot(&screen, end);
+        screen.go(under);
+        let far = spot(&screen, start).distance(under);
+        for _ in 0..12 {
+            screen.frame(vec![Input::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 30.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(spot(&screen, start).distance(spot(&screen, end)) > far * 1.3);
+        assert!(spot(&screen, end).distance(under) < 1.0);
+
+        // Uma área cobre o token; a névoa revela onde o pincel passa.
+        screen.room.board.fit();
+        screen.frame(Vec::new());
+        screen.room.board.turn_to(Tool::Area(AreaKind::Circle));
+        let edge = Pt::new(end.x + 2 * side, end.y);
+        screen.drag(spot(&screen, end), spot(&screen, edge));
+        screen.frame(Vec::new());
+        let mark = screen.room.board.marks.values().next().unwrap().clone();
+        assert_eq!(screen.room.board.inside(&mark.shape), ids);
+
+        screen.room.gm_act(|h| {
+            h.table(|t| {
+                let mut foggy = t.scene_list().scenes[0].clone();
+                foggy.fogged = true;
+                t.edit_scene(foggy)
+            })
+        });
+        screen.frame(Vec::new());
+        screen.room.board.turn_to(Tool::Fog(Brush::Round));
+        screen.drag(spot(&screen, start), spot(&screen, end));
+        screen.frame(Vec::new());
+        assert!(screen.room.board.revealed(end));
+        assert!(!screen.room.board.revealed(Pt::new(30, 30)));
+
+        // O botão direito abre o menu do token.
+        screen.room.board.turn_to(Tool::Select);
+        screen.go(spot(&screen, end));
+        for pressed in [true, false] {
+            screen.frame(vec![Input::PointerButton {
+                pos: screen.at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        screen.frame(Vec::new());
+        assert!(egui::Popup::is_any_open(&screen.ctx));
+        assert_eq!(screen.room.board.spot.token, Some(ids[0]));
+        screen.key(egui::Key::Escape, Modifiers::NONE);
+
+        // Todas as abas novas desenham.
+        for tab in [
+            Tab::Combat,
+            Tab::Encounters,
+            Tab::Library,
+            Tab::Monster(3),
+            Tab::Spell(3),
+        ] {
+            screen.room.dock.open(tab);
+            screen.frame(Vec::new());
+            screen.frame(Vec::new());
+        }
+    }
+
+    #[test]
+    fn dropping_a_monster_from_the_library_on_the_scene() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        screen.room.gm(|t| t.new_scene("Ponte"));
+        screen.room.dock.open(Tab::Library);
+        for _ in 0..4 {
+            screen.frame(Vec::new());
+        }
+        // Biblioteca na direita, mapa na esquerda.
+        screen.drag(pos2(520.0, 73.0), pos2(890.0, 400.0));
+        assert_eq!(screen.panes(), [vec![Tab::Scene], vec![Tab::Library]]);
+        for _ in 0..3 {
+            screen.frame(Vec::new());
+        }
+        let middle = screen.room.board.middle();
+        let to = screen.room.board.on_screen(middle).unwrap();
+        screen.drag(pos2(690.0, 400.0), to);
+        screen.frame(Vec::new());
+        let token = screen.room.board.tokens.values().next().unwrap();
+        assert!(token.hidden, "monstro novo entra oculto");
+        assert!(token.at.distance(middle) < 100.0);
+    }
+
+    #[test]
+    fn dragging_a_tab_splits_the_center_and_dragging_back_joins_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let doc = screen.room.gm(|t| t.new_doc("Taverna", ""));
+        let taverna = Tab::Doc(doc);
+        screen.frame(Vec::new());
+        screen.room.dock.open(taverna);
+        for _ in 0..3 {
+            screen.frame(Vec::new());
+        }
+        assert_eq!(screen.panes(), [vec![Tab::Scene, taverna]]);
+
+        // Da faixa de abas até a borda direita do centro.
+        screen.drag(pos2(500.0, 73.0), pos2(890.0, 400.0));
+        assert_eq!(screen.panes(), [vec![Tab::Scene], vec![taverna]]);
+        // De volta para a faixa da esquerda: a divisão vazia some.
+        screen.drag(pos2(650.0, 73.0), pos2(480.0, 73.0));
+        assert_eq!(screen.panes(), [vec![Tab::Scene, taverna]]);
+        // A Cena principal não sai do lugar.
+        screen.drag(pos2(300.0, 73.0), pos2(890.0, 400.0));
+        assert_eq!(screen.panes(), [vec![Tab::Scene, taverna]]);
+        // Clicar de novo no arquivo não abre uma segunda aba.
+        screen.room.dock.open(taverna);
+        assert_eq!(screen.panes(), [vec![Tab::Scene, taverna]]);
+    }
+}

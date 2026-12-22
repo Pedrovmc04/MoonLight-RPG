@@ -1,0 +1,33 @@
+# Compilação e programas prontos: quem publica é o GitHub, na página de versões.
+/target
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# Sala de demonstração e capturas de tela
+/demonstracao
+/docs/capturas
+
+# Dados de quem usa: salas, cópias, identidade e fichas
+*.mlroom*
+*.moonlight
+*.sqlite*
+*.db*
+identity.key
+settings.json
+/dados
+/rooms
+/copias
+
+# Registros e arquivos do computador
+*.log
+*.bak
+*.tmp
+*.parcial
+.env*
+Thumbs.db
+desktop.ini
+.claude/
+.idea/
+.vscode/

@@ -1,0 +1,917 @@
+{
+  "formato": 1,
+  "id": "quinta-edicao-2024",
+  "versao": 1,
+  "nome": "Quinta edição, regras de 2024",
+  "credito": "This work includes material from the System Reference Document 5.2.1 (\"SRD 5.2.1\") by Wizards of the Coast LLC, available at https://www.dndbeyond.com/srd. The SRD 5.2.1 is licensed under the Creative Commons Attribution 4.0 International License, available at https://creativecommons.org/licenses/by/4.0/legalcode.",
+  "painel": [
+    {"nome": "Vida", "campo": "vida"},
+    {"nome": "Defesa", "campo": "defesa"},
+    {"nome": "Percepção passiva", "campo": "percepcao_passiva"}
+  ],
+  "secoes": [
+    {
+      "nome": "Personagem",
+      "campos": [
+        {"id": "classe", "nome": "Classe", "tipo": "texto"},
+        {"id": "subclasse", "nome": "Subclasse", "tipo": "texto"},
+        {"id": "nivel", "nome": "Nível", "tipo": "numero", "min": 1, "max": 20, "padrao": 1},
+        {"id": "especie", "nome": "Espécie", "tipo": "texto"},
+        {"id": "antecedente", "nome": "Antecedente", "tipo": "texto"},
+        {"id": "alinhamento", "nome": "Alinhamento", "tipo": "texto"},
+        {
+          "id": "tamanho",
+          "nome": "Tamanho",
+          "tipo": "escolha",
+          "padrao": 2,
+          "opcoes": [{"nome": "Pequeno", "valor": 1}, {"nome": "Médio", "valor": 2}, {"nome": "Grande", "valor": 3}]
+        },
+        {"id": "xp", "nome": "Experiência", "tipo": "numero", "min": 0, "max": 1000000},
+        {"id": "inspiracao", "nome": "Inspiração heroica", "tipo": "marca"}
+      ]
+    },
+    {
+      "nome": "Atributos",
+      "campos": [
+        {
+          "id": "for",
+          "nome": "Força",
+          "tipo": "numero",
+          "min": 1,
+          "max": 30,
+          "padrao": 10,
+          "destaque": "mod_for"
+        },
+        {
+          "id": "mod_for",
+          "nome": "Força",
+          "tipo": "calculo",
+          "formula": "(for - 10) / 2",
+          "oculto": true,
+          "rolagem": "1d20 + {mod_for} - {2 * exaustao}"
+        },
+        {
+          "id": "des",
+          "nome": "Destreza",
+          "tipo": "numero",
+          "min": 1,
+          "max": 30,
+          "padrao": 10,
+          "destaque": "mod_des"
+        },
+        {
+          "id": "mod_des",
+          "nome": "Destreza",
+          "tipo": "calculo",
+          "formula": "(des - 10) / 2",
+          "oculto": true,
+          "rolagem": "1d20 + {mod_des} - {2 * exaustao}"
+        },
+        {
+          "id": "con",
+          "nome": "Constituição",
+          "tipo": "numero",
+          "min": 1,
+          "max": 30,
+          "padrao": 10,
+          "destaque": "mod_con"
+        },
+        {
+          "id": "mod_con",
+          "nome": "Constituição",
+          "tipo": "calculo",
+          "formula": "(con - 10) / 2",
+          "oculto": true,
+          "rolagem": "1d20 + {mod_con} - {2 * exaustao}"
+        },
+        {
+          "id": "int",
+          "nome": "Inteligência",
+          "tipo": "numero",
+          "min": 1,
+          "max": 30,
+          "padrao": 10,
+          "destaque": "mod_int"
+        },
+        {
+          "id": "mod_int",
+          "nome": "Inteligência",
+          "tipo": "calculo",
+          "formula": "(int - 10) / 2",
+          "oculto": true,
+          "rolagem": "1d20 + {mod_int} - {2 * exaustao}"
+        },
+        {
+          "id": "sab",
+          "nome": "Sabedoria",
+          "tipo": "numero",
+          "min": 1,
+          "max": 30,
+          "padrao": 10,
+          "destaque": "mod_sab"
+        },
+        {
+          "id": "mod_sab",
+          "nome": "Sabedoria",
+          "tipo": "calculo",
+          "formula": "(sab - 10) / 2",
+          "oculto": true,
+          "rolagem": "1d20 + {mod_sab} - {2 * exaustao}"
+        },
+        {
+          "id": "car",
+          "nome": "Carisma",
+          "tipo": "numero",
+          "min": 1,
+          "max": 30,
+          "padrao": 10,
+          "destaque": "mod_car"
+        },
+        {
+          "id": "mod_car",
+          "nome": "Carisma",
+          "tipo": "calculo",
+          "formula": "(car - 10) / 2",
+          "oculto": true,
+          "rolagem": "1d20 + {mod_car} - {2 * exaustao}"
+        }
+      ]
+    },
+    {
+      "nome": "Combate",
+      "largura": "meia",
+      "campos": [
+        {
+          "id": "vida",
+          "nome": "Vida",
+          "tipo": "numero",
+          "min": 0,
+          "max": 999,
+          "padrao": 10,
+          "maximo": "vida_max"
+        },
+        {
+          "id": "vida_max",
+          "nome": "Vida máxima",
+          "tipo": "numero",
+          "min": 1,
+          "max": 999,
+          "padrao": 10,
+          "oculto": true
+        },
+        {"id": "vida_temp", "nome": "Vida temporária", "tipo": "numero", "min": 0, "max": 999},
+        {
+          "id": "defesa",
+          "nome": "Defesa (CA)",
+          "tipo": "calculo",
+          "formula": "armadura + se(limite_des == 0, 0, min(mod_des, limite_des)) + 2 * escudo + bonus_defesa",
+          "ajuda": "Vem da armadura, da Destreza e do escudo, na seção Defesa."
+        },
+        {
+          "id": "iniciativa",
+          "nome": "Iniciativa",
+          "tipo": "calculo",
+          "formula": "mod_des + bonus_iniciativa",
+          "rolagem": "1d20 + {iniciativa} - {2 * exaustao}"
+        },
+        {
+          "id": "proficiencia",
+          "nome": "Bônus de proficiência",
+          "tipo": "calculo",
+          "formula": "2 + (nivel - 1) / 4"
+        },
+        {
+          "id": "percepcao_passiva",
+          "nome": "Percepção passiva",
+          "tipo": "calculo",
+          "formula": "10 + percepcao + bonus_passiva"
+        },
+        {"id": "deslocamento", "nome": "Deslocamento", "tipo": "texto"},
+        {
+          "id": "exaustao",
+          "nome": "Exaustão",
+          "tipo": "numero",
+          "min": 0,
+          "max": 6,
+          "ajuda": "Cada nível tira 2 dos testes de d20, já somado nas rolagens, e 1,5 m do deslocamento. No nível 6 o personagem morre."
+        }
+      ]
+    },
+    {
+      "nome": "Defesa e ajustes",
+      "largura": "meia",
+      "campos": [
+        {
+          "id": "armadura",
+          "nome": "Defesa da armadura",
+          "tipo": "numero",
+          "min": 0,
+          "max": 30,
+          "padrao": 10,
+          "ajuda": "Sem armadura, 10. Com armadura, o número dela, sem a Destreza."
+        },
+        {
+          "id": "limite_des",
+          "nome": "Destreza na defesa",
+          "tipo": "escolha",
+          "padrao": 99,
+          "opcoes": [
+            {"nome": "Inteira (sem armadura ou leve)", "valor": 99},
+            {"nome": "Até +2 (média)", "valor": 2},
+            {"nome": "Nenhuma (pesada)", "valor": 0}
+          ]
+        },
+        {"id": "escudo", "nome": "Escudo", "tipo": "marca"},
+        {
+          "id": "bonus_defesa",
+          "nome": "Outros bônus de defesa",
+          "tipo": "numero",
+          "min": -20,
+          "max": 20,
+          "padrao": 0
+        },
+        {
+          "id": "bonus_iniciativa",
+          "nome": "Bônus de iniciativa",
+          "tipo": "numero",
+          "min": -20,
+          "max": 20,
+          "padrao": 0
+        },
+        {
+          "id": "bonus_passiva",
+          "nome": "Bônus de percepção passiva",
+          "tipo": "numero",
+          "min": -20,
+          "max": 20,
+          "padrao": 0
+        }
+      ]
+    },
+    {
+      "nome": "Testes de resistência",
+      "largura": "meia",
+      "campos": [
+        {
+          "id": "res_for",
+          "nome": "Força",
+          "tipo": "teste",
+          "formula": "mod_for",
+          "bonus": "proficiencia",
+          "rolagem": "1d20 + {res_for} - {2 * exaustao}"
+        },
+        {
+          "id": "res_des",
+          "nome": "Destreza",
+          "tipo": "teste",
+          "formula": "mod_des",
+          "bonus": "proficiencia",
+          "rolagem": "1d20 + {res_des} - {2 * exaustao}"
+        },
+        {
+          "id": "res_con",
+          "nome": "Constituição",
+          "tipo": "teste",
+          "formula": "mod_con",
+          "bonus": "proficiencia",
+          "rolagem": "1d20 + {res_con} - {2 * exaustao}"
+        },
+        {
+          "id": "res_int",
+          "nome": "Inteligência",
+          "tipo": "teste",
+          "formula": "mod_int",
+          "bonus": "proficiencia",
+          "rolagem": "1d20 + {res_int} - {2 * exaustao}"
+        },
+        {
+          "id": "res_sab",
+          "nome": "Sabedoria",
+          "tipo": "teste",
+          "formula": "mod_sab",
+          "bonus": "proficiencia",
+          "rolagem": "1d20 + {res_sab} - {2 * exaustao}"
+        },
+        {
+          "id": "res_car",
+          "nome": "Carisma",
+          "tipo": "teste",
+          "formula": "mod_car",
+          "bonus": "proficiencia",
+          "rolagem": "1d20 + {res_car} - {2 * exaustao}"
+        }
+      ]
+    },
+    {
+      "nome": "Perícias",
+      "largura": "meia",
+      "campos": [
+        {
+          "id": "acrobacia",
+          "nome": "Acrobacia",
+          "tipo": "teste",
+          "detalhe": "Des",
+          "formula": "mod_des",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {acrobacia} - {2 * exaustao}"
+        },
+        {
+          "id": "arcanismo",
+          "nome": "Arcanismo",
+          "tipo": "teste",
+          "detalhe": "Int",
+          "formula": "mod_int",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {arcanismo} - {2 * exaustao}"
+        },
+        {
+          "id": "atletismo",
+          "nome": "Atletismo",
+          "tipo": "teste",
+          "detalhe": "For",
+          "formula": "mod_for",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {atletismo} - {2 * exaustao}"
+        },
+        {
+          "id": "atuacao",
+          "nome": "Atuação",
+          "tipo": "teste",
+          "detalhe": "Car",
+          "formula": "mod_car",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {atuacao} - {2 * exaustao}"
+        },
+        {
+          "id": "enganacao",
+          "nome": "Enganação",
+          "tipo": "teste",
+          "detalhe": "Car",
+          "formula": "mod_car",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {enganacao} - {2 * exaustao}"
+        },
+        {
+          "id": "furtividade",
+          "nome": "Furtividade",
+          "tipo": "teste",
+          "detalhe": "Des",
+          "formula": "mod_des",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {furtividade} - {2 * exaustao}"
+        },
+        {
+          "id": "historia",
+          "nome": "História",
+          "tipo": "teste",
+          "detalhe": "Int",
+          "formula": "mod_int",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {historia} - {2 * exaustao}"
+        },
+        {
+          "id": "intimidacao",
+          "nome": "Intimidação",
+          "tipo": "teste",
+          "detalhe": "Car",
+          "formula": "mod_car",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {intimidacao} - {2 * exaustao}"
+        },
+        {
+          "id": "intuicao",
+          "nome": "Intuição",
+          "tipo": "teste",
+          "detalhe": "Sab",
+          "formula": "mod_sab",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {intuicao} - {2 * exaustao}"
+        },
+        {
+          "id": "investigacao",
+          "nome": "Investigação",
+          "tipo": "teste",
+          "detalhe": "Int",
+          "formula": "mod_int",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {investigacao} - {2 * exaustao}"
+        },
+        {
+          "id": "lidar_animais",
+          "nome": "Lidar com Animais",
+          "tipo": "teste",
+          "detalhe": "Sab",
+          "formula": "mod_sab",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {lidar_animais} - {2 * exaustao}"
+        },
+        {
+          "id": "medicina",
+          "nome": "Medicina",
+          "tipo": "teste",
+          "detalhe": "Sab",
+          "formula": "mod_sab",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {medicina} - {2 * exaustao}"
+        },
+        {
+          "id": "natureza",
+          "nome": "Natureza",
+          "tipo": "teste",
+          "detalhe": "Int",
+          "formula": "mod_int",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {natureza} - {2 * exaustao}"
+        },
+        {
+          "id": "percepcao",
+          "nome": "Percepção",
+          "tipo": "teste",
+          "detalhe": "Sab",
+          "formula": "mod_sab",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {percepcao} - {2 * exaustao}"
+        },
+        {
+          "id": "persuasao",
+          "nome": "Persuasão",
+          "tipo": "teste",
+          "detalhe": "Car",
+          "formula": "mod_car",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {persuasao} - {2 * exaustao}"
+        },
+        {
+          "id": "prestidigitacao",
+          "nome": "Prestidigitação",
+          "tipo": "teste",
+          "detalhe": "Des",
+          "formula": "mod_des",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {prestidigitacao} - {2 * exaustao}"
+        },
+        {
+          "id": "religiao",
+          "nome": "Religião",
+          "tipo": "teste",
+          "detalhe": "Int",
+          "formula": "mod_int",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {religiao} - {2 * exaustao}"
+        },
+        {
+          "id": "sobrevivencia",
+          "nome": "Sobrevivência",
+          "tipo": "teste",
+          "detalhe": "Sab",
+          "formula": "mod_sab",
+          "bonus": "proficiencia",
+          "niveis": 2,
+          "rolagem": "1d20 + {sobrevivencia} - {2 * exaustao}"
+        }
+      ]
+    },
+    {
+      "nome": "Ataques",
+      "lista": {
+        "id": "ataques",
+        "item": "ataque",
+        "colunas": [
+          {"id": "ataque", "nome": "Nome", "tipo": "texto"},
+          {
+            "id": "atributo_ataque",
+            "nome": "Atributo",
+            "tipo": "escolha",
+            "opcoes": [
+              {"nome": "Força", "valor": 1},
+              {"nome": "Destreza", "valor": 2},
+              {"nome": "Constituição", "valor": 3},
+              {"nome": "Inteligência", "valor": 4},
+              {"nome": "Sabedoria", "valor": 5},
+              {"nome": "Carisma", "valor": 6}
+            ]
+          },
+          {"id": "treinado", "nome": "Com proficiência", "tipo": "marca", "padrao": 1},
+          {
+            "id": "bonus_acerto",
+            "nome": "Outros bônus no acerto",
+            "tipo": "numero",
+            "min": -20,
+            "max": 20,
+            "padrao": 0
+          },
+          {
+            "id": "dano",
+            "nome": "Dados de dano",
+            "tipo": "dados",
+            "resumo": true,
+            "ajuda": "Só os dados, como 1d8."
+          },
+          {"id": "soma_atributo", "nome": "Somar o atributo no dano", "tipo": "marca", "padrao": 1},
+          {
+            "id": "bonus_dano",
+            "nome": "Outros bônus no dano",
+            "tipo": "numero",
+            "min": -50,
+            "max": 50,
+            "padrao": 0
+          },
+          {"id": "tipo_dano", "nome": "Tipo de dano", "tipo": "texto", "resumo": true},
+          {"id": "alcance_ataque", "nome": "Alcance", "tipo": "texto"},
+          {"id": "obs_ataque", "nome": "Propriedades e maestria", "tipo": "texto"},
+          {
+            "id": "acerto",
+            "nome": "Acerto",
+            "tipo": "calculo",
+            "formula": "escolha(atributo_ataque, mod_for, mod_des, mod_con, mod_int, mod_sab, mod_car) + treinado * proficiencia + bonus_acerto",
+            "resumo": true
+          },
+          {
+            "id": "dano_fixo",
+            "nome": "Dano fixo",
+            "tipo": "calculo",
+            "formula": "soma_atributo * escolha(atributo_ataque, mod_for, mod_des, mod_con, mod_int, mod_sab, mod_car) + bonus_dano",
+            "resumo": true
+          }
+        ],
+        "rolagens": [
+          {"nome": "Ataque", "rolagem": "1d20 + {acerto} - {2 * exaustao}"},
+          {"nome": "Dano", "rolagem": "{dano} + {dano_fixo}"},
+          {"nome": "Crítico", "rolagem": "{dano|critico} + {dano_fixo}"}
+        ]
+      }
+    },
+    {
+      "nome": "Conjuração",
+      "largura": "meia",
+      "campos": [
+        {
+          "id": "atributo_magia",
+          "nome": "Atributo de conjuração",
+          "tipo": "escolha",
+          "padrao": 0,
+          "opcoes": [
+            {"nome": "Não conjura", "valor": 0},
+            {"nome": "Inteligência", "valor": 4},
+            {"nome": "Sabedoria", "valor": 5},
+            {"nome": "Carisma", "valor": 6}
+          ]
+        },
+        {
+          "id": "bonus_magia",
+          "nome": "Outros bônus de magia",
+          "tipo": "numero",
+          "min": -20,
+          "max": 20,
+          "padrao": 0
+        },
+        {
+          "id": "mod_magia",
+          "nome": "Modificador de conjuração",
+          "tipo": "calculo",
+          "formula": "escolha(atributo_magia, mod_for, mod_des, mod_con, mod_int, mod_sab, mod_car)"
+        },
+        {
+          "id": "cd_magia",
+          "nome": "CD das magias",
+          "tipo": "calculo",
+          "formula": "se(atributo_magia == 0, 0, 8 + proficiencia + mod_magia + bonus_magia)"
+        },
+        {
+          "id": "ataque_magia",
+          "nome": "Ataque mágico",
+          "tipo": "calculo",
+          "formula": "se(atributo_magia == 0, 0, proficiencia + mod_magia + bonus_magia)",
+          "rolagem": "1d20 + {ataque_magia} - {2 * exaustao}"
+        }
+      ]
+    },
+    {
+      "nome": "Espaços de magia",
+      "largura": "meia",
+      "campos": [
+        {
+          "id": "espacos1",
+          "nome": "1º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos1_max"
+        },
+        {
+          "id": "espacos1_max",
+          "nome": "1º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos2",
+          "nome": "2º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos2_max"
+        },
+        {
+          "id": "espacos2_max",
+          "nome": "2º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos3",
+          "nome": "3º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos3_max"
+        },
+        {
+          "id": "espacos3_max",
+          "nome": "3º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos4",
+          "nome": "4º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos4_max"
+        },
+        {
+          "id": "espacos4_max",
+          "nome": "4º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos5",
+          "nome": "5º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos5_max"
+        },
+        {
+          "id": "espacos5_max",
+          "nome": "5º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos6",
+          "nome": "6º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos6_max"
+        },
+        {
+          "id": "espacos6_max",
+          "nome": "6º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos7",
+          "nome": "7º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos7_max"
+        },
+        {
+          "id": "espacos7_max",
+          "nome": "7º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos8",
+          "nome": "8º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos8_max"
+        },
+        {
+          "id": "espacos8_max",
+          "nome": "8º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        },
+        {
+          "id": "espacos9",
+          "nome": "9º círculo",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "maximo": "espacos9_max"
+        },
+        {
+          "id": "espacos9_max",
+          "nome": "9º círculo, total",
+          "tipo": "numero",
+          "min": 0,
+          "max": 9,
+          "oculto": true
+        }
+      ]
+    },
+    {
+      "nome": "Magias",
+      "lista": {
+        "id": "magias",
+        "item": "magia",
+        "colunas": [
+          {"id": "magia", "nome": "Nome", "tipo": "texto"},
+          {
+            "id": "circulo",
+            "nome": "Círculo",
+            "tipo": "numero",
+            "min": 0,
+            "max": 9,
+            "resumo": true,
+            "ajuda": "0 é truque."
+          },
+          {"id": "preparada", "nome": "Preparada", "tipo": "marca", "resumo": true},
+          {"id": "concentracao", "nome": "Concentração", "tipo": "marca", "resumo": true},
+          {"id": "ritual", "nome": "Ritual", "tipo": "marca"},
+          {"id": "tempo", "nome": "Tempo de conjuração", "tipo": "texto"},
+          {"id": "alcance_magia", "nome": "Alcance", "tipo": "texto"},
+          {"id": "duracao", "nome": "Duração", "tipo": "texto"},
+          {"id": "componentes", "nome": "Componentes", "tipo": "texto"},
+          {"id": "rola_ataque", "nome": "Pede ataque mágico", "tipo": "marca"},
+          {"id": "efeito", "nome": "Dados de dano ou cura", "tipo": "dados", "resumo": true},
+          {"id": "soma_magia", "nome": "Somar o modificador nos dados", "tipo": "marca"},
+          {"id": "descricao_magia", "nome": "Descrição", "tipo": "longo"}
+        ],
+        "rolagens": [
+          {"nome": "Ataque", "rolagem": "1d20 + {ataque_magia} - {2 * exaustao}", "se": "rola_ataque"},
+          {"nome": "Dados", "rolagem": "{efeito} + {soma_magia * mod_magia}"},
+          {"nome": "Crítico", "rolagem": "{efeito|critico} + {soma_magia * mod_magia}", "se": "rola_ataque"}
+        ]
+      }
+    },
+    {
+      "nome": "Inventário",
+      "campos": [
+        {"id": "pc", "nome": "Cobre", "tipo": "numero", "max": 1000000},
+        {"id": "pp", "nome": "Prata", "tipo": "numero", "max": 1000000},
+        {"id": "pe", "nome": "Electro", "tipo": "numero", "max": 1000000},
+        {"id": "po", "nome": "Ouro", "tipo": "numero", "max": 1000000},
+        {"id": "pl", "nome": "Platina", "tipo": "numero", "max": 1000000},
+        {
+          "id": "carga",
+          "nome": "Carga (kg)",
+          "tipo": "calculo",
+          "formula": "soma(itens.peso_total)",
+          "casas": 1
+        },
+        {
+          "id": "carga_max",
+          "nome": "Carga máxima (kg)",
+          "tipo": "calculo",
+          "formula": "for * 68 * se(tamanho == 3, 2, 1)",
+          "casas": 1,
+          "ajuda": "Força x 15 libras, ou o dobro para tamanho Grande."
+        },
+        {
+          "id": "sintonizados",
+          "nome": "Itens em sintonia (até 3)",
+          "tipo": "calculo",
+          "formula": "soma(itens.sintonia)"
+        }
+      ],
+      "lista": {
+        "id": "itens",
+        "item": "item",
+        "colunas": [
+          {"id": "item", "nome": "Nome", "tipo": "texto"},
+          {
+            "id": "quantidade",
+            "nome": "Quantidade",
+            "tipo": "numero",
+            "min": 0,
+            "max": 99999,
+            "padrao": 1,
+            "resumo": true
+          },
+          {
+            "id": "peso",
+            "nome": "Peso de cada um (kg)",
+            "tipo": "numero",
+            "min": 0,
+            "max": 100000,
+            "casas": 1
+          },
+          {"id": "equipado", "nome": "Equipado", "tipo": "marca", "resumo": true},
+          {"id": "sintonia", "nome": "Em sintonia", "tipo": "marca"},
+          {"id": "descricao_item", "nome": "Descrição", "tipo": "longo"},
+          {
+            "id": "peso_total",
+            "nome": "Peso (kg)",
+            "tipo": "calculo",
+            "formula": "quantidade * peso",
+            "casas": 1,
+            "resumo": true
+          }
+        ]
+      }
+    },
+    {
+      "nome": "Características e talentos",
+      "largura": "meia",
+      "lista": {
+        "id": "tracos",
+        "item": "característica",
+        "colunas": [
+          {"id": "traco", "nome": "Nome", "tipo": "texto"},
+          {"id": "usos", "nome": "Usos restantes", "tipo": "numero", "min": 0, "max": 99, "resumo": true},
+          {"id": "descricao_traco", "nome": "Descrição", "tipo": "longo"}
+        ]
+      }
+    },
+    {
+      "nome": "Vida por um fio",
+      "largura": "meia",
+      "campos": [
+        {
+          "id": "dado_vida",
+          "nome": "Dado de vida",
+          "tipo": "dados",
+          "ajuda": "O da sua classe, como 1d8. Clique em Recuperar vida para rolar."
+        },
+        {
+          "id": "dados_vida",
+          "nome": "Dados de vida",
+          "tipo": "numero",
+          "min": 0,
+          "max": 20,
+          "padrao": 1,
+          "maximo": "nivel"
+        },
+        {
+          "id": "recuperar",
+          "nome": "Recuperar vida",
+          "tipo": "calculo",
+          "formula": "mod_con",
+          "rolagem": "{dado_vida} + {mod_con}"
+        },
+        {"id": "morte_sucessos", "nome": "Sucessos contra a morte", "tipo": "numero", "min": 0, "max": 3},
+        {"id": "morte_falhas", "nome": "Falhas contra a morte", "tipo": "numero", "min": 0, "max": 3},
+        {
+          "id": "morte",
+          "nome": "Salvaguarda contra a morte",
+          "tipo": "calculo",
+          "formula": "0 - 2 * exaustao",
+          "rolagem": "1d20 - {2 * exaustao}"
+        }
+      ]
+    },
+    {
+      "nome": "Anotações",
+      "campos": [
+        {"id": "idiomas", "nome": "Idiomas", "tipo": "texto"},
+        {"id": "treinamentos", "nome": "Ferramentas e treinamentos", "tipo": "texto"},
+        {"id": "aparencia", "nome": "Aparência e personalidade", "tipo": "longo"},
+        {"id": "anotacoes", "nome": "Anotações", "tipo": "longo"}
+      ]
+    }
+  ]
+}
