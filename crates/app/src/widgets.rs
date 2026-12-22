@@ -1,9 +1,9 @@
 //! Peças reutilizadas: botões, seletores, diálogos e estados vazios.
 
 use eframe::egui::{
-    self, Align, Color32, Context, CornerRadius, Id, Label, Layout, Modal, Rect, Response,
-    RichText, Role, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, WidgetInfo, WidgetText,
-    pos2, vec2,
+    self, Align, Color32, Context, CornerRadius, DragValue, Id, Label, Layout, Modal, Rect,
+    Response, RichText, Role, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, WidgetInfo,
+    WidgetText, pos2, vec2,
 };
 
 use crate::{
@@ -267,6 +267,17 @@ pub fn title(text: impl Into<String>) -> RichText {
 
 pub fn bold(text: impl Into<String>) -> RichText {
     RichText::new(text).text_style(design::strong())
+}
+
+/// Número com até duas casas depois da vírgula, escrito do jeito daqui.
+pub fn decimal(drag: DragValue<'_>) -> DragValue<'_> {
+    drag.custom_formatter(|n, _| show_decimal(n))
+        .custom_parser(|text| text.replace(',', ".").trim().parse().ok())
+}
+
+fn show_decimal(n: f64) -> String {
+    let text = format!("{n:.2}").replace('.', ",");
+    text.trim_end_matches('0').trim_end_matches(',').to_owned()
 }
 
 /// Campo de texto de uma linha, na largura toda.

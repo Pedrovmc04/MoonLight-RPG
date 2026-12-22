@@ -112,7 +112,6 @@ pub struct Light {
     pub scene: SceneId,
     pub at: Pt,
     pub glow: Glow,
-    pub color: [u8; 3],
     pub on: bool,
 }
 

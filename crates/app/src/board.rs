@@ -830,7 +830,6 @@ impl Board {
                         scene: scene.id,
                         at: whole(at),
                         glow: self.paint.glow,
-                        color: [0xFF, 0xD6, 0x6E],
                         on: true,
                     };
                     let id = light.id;

@@ -26,7 +26,7 @@ use crate::{
     icons::Icon,
     native::{self, Picker},
     settings::Settings,
-    widgets::{Btn, Kind, bold, confirm, empty_state, field, message, segmented, title},
+    widgets::{Btn, Kind, bold, confirm, decimal, empty_state, field, message, segmented, title},
 };
 
 const RIGHTS: &str = "Use só músicas e efeitos que você pode tocar para o grupo: seus, livres ou com licença. Os jogadores ouvem durante a sessão, e o arquivo não fica no computador deles.";
@@ -522,14 +522,7 @@ impl SoundView {
             let most = f32::from(MAX_FADE) / 1000.0;
             ui.label("Transição entre músicas");
             let drag = DragValue::new(&mut seconds).range(0.0..=most).speed(0.1);
-            if ui
-                .add(
-                    drag.suffix(" s")
-                        .custom_formatter(|n, _| format!("{n:.1}").replace('.', ","))
-                        .custom_parser(|s| s.replace(',', ".").trim().parse().ok()),
-                )
-                .changed()
-            {
+            if ui.add(decimal(drag.suffix(" s"))).changed() {
                 list.fade = (seconds * 1000.0) as u16;
             }
         });

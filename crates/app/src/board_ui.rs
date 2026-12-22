@@ -24,7 +24,9 @@ use crate::{
     icons::Icon,
     map::rgb,
     native::{Ask as FileAsk, Picker},
-    widgets::{Btn, Kind, bold, confirm, dialog, dialog_buttons, field, inline_icon, segmented},
+    widgets::{
+        Btn, Kind, bold, confirm, decimal, dialog, dialog_buttons, field, inline_icon, segmented,
+    },
 };
 
 /// Cores de tokens e desenhos.
@@ -38,7 +40,7 @@ const INKS: [([u8; 3], &str); 8] = [
     ([0x6B, 0x72, 0x80], "Cinza"),
     ([0x1E, 0x22, 0x2B], "Preto"),
 ];
-pub const SIDE_PANEL: f32 = 272.0;
+pub const SIDE_PANEL: f32 = 268.0;
 /// Altura da linha do turno em janela pequena.
 const STRIP: f32 = 50.0;
 
@@ -102,6 +104,8 @@ pub struct Forms {
     condition: String,
     turns: u32,
     own_bar: Option<bool>,
+    /// Última cena trazida à vista na barra.
+    chip: Option<SceneId>,
 }
 
 fn small(text: impl Into<String>, t: &Tokens) -> RichText {
@@ -176,6 +180,7 @@ fn inks(ui: &mut Ui, t: &Tokens, color: &mut [u8; 3]) {
 
 /// Painel por cima do mapa, que segura os cliques.
 fn floating<R>(ui: &mut Ui, t: &Tokens, area: Rect, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let margin = if id == "toolbar" { space::XS } else { space::S };
     let builder = UiBuilder::new()
         .max_rect(area)
         .id_salt(id)
@@ -185,7 +190,7 @@ fn floating<R>(ui: &mut Ui, t: &Tokens, area: Rect, id: &str, add: impl FnOnce(&
             .fill(t.surface)
             .stroke(Stroke::new(1.0, t.border))
             .corner_radius(radius::L)
-            .inner_margin(space::S)
+            .inner_margin(margin)
             .show(ui, add)
             .inner
     })
@@ -269,7 +274,8 @@ impl Board {
     fn toolbar(&mut self, ui: &mut Ui, t: &Tokens, cx: &Context, out: &mut Vec<Ask>) {
         let gm = cx.host.is_some();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+            // Na janela padrão, todas as ferramentas cabem em uma linha ao lado do painel.
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
             let tool = |ui: &mut Ui, board: &mut Self, icon, name: &str, tool: Tool| {
                 let on = std::mem::discriminant(&board.tool) == std::mem::discriminant(&tool);
                 if Btn::icon_only(icon, name)
@@ -1035,7 +1041,7 @@ impl Board {
         ui.horizontal(|ui| {
             let label = ui.label("Casa").id;
             let drag = DragValue::new(&mut side).speed(0.25).range(8.0..=1000.0);
-            let drag = ui.add(drag.suffix(" pontos").max_decimals(2));
+            let drag = ui.add(decimal(drag.suffix(" pontos")));
             if drag.labelled_by(label).changed() {
                 draft.grid.cell = (side * 100.0).round() as u32;
             }
@@ -1043,7 +1049,7 @@ impl Board {
         ui.horizontal(|ui| {
             let label = ui.label("Casas na largura").id;
             let drag = DragValue::new(&mut across).speed(0.1).range(1.0..=1000.0);
-            if ui.add(drag.max_decimals(1)).labelled_by(label).changed() {
+            if ui.add(decimal(drag)).labelled_by(label).changed() {
                 let cell = f64::from(draft.width) / across * 100.0;
                 draft.grid.cell = (cell.round() as u32).clamp(
                     moonlight_core::scene::Grid::MIN_CELL,
@@ -1065,7 +1071,7 @@ impl Board {
             let label = ui.label("Uma casa mede").id;
             let mut size = f64::from(draft.scale.tenths) / 10.0;
             let drag = DragValue::new(&mut size).speed(0.1).range(0.1..=10_000.0);
-            if ui.add(drag.max_decimals(1)).labelled_by(label).changed() {
+            if ui.add(decimal(drag)).labelled_by(label).changed() {
                 draft.scale.tenths = (size * 10.0).round() as u32;
             }
         });
@@ -1273,6 +1279,10 @@ impl Board {
                     chip = chip.icon(Icon::Eye);
                 }
                 let chip = ui.push_id(scene.id, |ui| chip.show(ui, t)).inner;
+                if looking && self.forms.chip != Some(scene.id) {
+                    self.forms.chip = Some(scene.id);
+                    chip.scroll_to_me(None);
+                }
                 if chip.clicked() && !looking {
                     cx.gm(out, |t| t.look_at(Some(scene.id)));
                 }
@@ -1687,7 +1697,7 @@ fn reach(ui: &mut Ui, t: &Tokens, name: &str, scale: Option<Scale>, tenths: &mut
         let mut cells = f64::from(*tenths) / 10.0;
         let max = f64::from(MAX_REACH) / 10.0;
         let drag = DragValue::new(&mut cells).range(0.0..=max).speed(0.1);
-        let drag = drag.max_decimals(1).suffix(" casas");
+        let drag = decimal(drag.suffix(" casas"));
         let changed = ui.add(drag).labelled_by(label).changed();
         if changed {
             *tenths = (cells * 10.0).round() as u16;

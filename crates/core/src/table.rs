@@ -1520,6 +1520,31 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_changes_template_and_its_owner_gets_both() {
+        let (mut t, _rx, _dir) = table();
+        let mut ana = join(&mut t, ANA, "Ana");
+        let id = new_sheet(&mut t, PersonId::Gm, Some(ANA));
+        let from = t.sheets[&id].sheet.template.id.clone();
+        assert_eq!(t.lost_in_template(id, &from), None, "já está nele");
+        assert!(t.move_sheet(id, "não existe").is_err());
+        drain(&mut ana);
+
+        assert!(t.lost_in_template(id, "lume").is_some());
+        t.move_sheet(id, "lume").unwrap();
+        let seen = drain(&mut ana);
+        let template = seen.iter().position(|m| matches!(m, HostMsg::Template(_)));
+        let sheet = seen
+            .iter()
+            .position(|m| matches!(m, HostMsg::Sheet(s) if s.template.id == "lume"));
+        assert!(template.unwrap() < sheet.unwrap());
+        assert_eq!(t.sheets[&id].owner, Some(ANA));
+        let roll = RollRef::Field("corpo".into());
+        let mode = Mode::Normal;
+        t.roll_sheet(PersonId::Player(ANA), id, &roll, mode, false)
+            .unwrap();
+    }
+
+    #[test]
     fn a_sheet_from_another_table_becomes_an_independent_copy() {
         let (mut t, _rx, _dir) = table();
         let _ana = join(&mut t, ANA, "Ana");

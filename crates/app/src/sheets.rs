@@ -294,7 +294,14 @@ impl Sheets {
             return;
         };
         let name = self.name(moving.sheet).unwrap_or("ficha").to_owned();
-        let heading = format!("Passar “{name}” para “{}”?", moving.to.name);
+        let room = self.all.get(&moving.sheet);
+        let same = room.is_some_and(|s| s.sheet.template.id == moving.to.reference.id);
+        let heading = if same {
+            format!("Atualizar “{name}” para a versão nova do modelo?")
+        } else {
+            format!("Passar “{name}” para “{}”?", moving.to.name)
+        };
+        let action = if same { "Atualizar" } else { "Passar ficha" };
         let detail = if moving.lost.is_empty() {
             "Tudo que está preenchido continua.".to_owned()
         } else {
@@ -310,7 +317,7 @@ impl Sheets {
                 some.join(", ")
             )
         };
-        if let Some(yes) = confirm(ui.ctx(), t, &heading, &detail, "Passar ficha") {
+        if let Some(yes) = confirm(ui.ctx(), t, &heading, &detail, action) {
             let moving = self.moving.take();
             if let Some(moving) = moving.filter(|_| yes) {
                 out.push(Request::Move(moving.sheet, moving.to.reference.id));
