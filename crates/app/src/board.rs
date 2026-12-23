@@ -17,7 +17,7 @@ use moonlight_core::{
     net::HostSession,
     scene::{
         AreaKind, BoardUpdate, CombatView, Fog, FogShape, Grid, GridKind, MarkId, MarkView, Pt,
-        SceneId, SceneView, Shape, TokenId, TokenView, measure,
+        SceneId, SceneView, Seed, Shape, TokenId, TokenView, measure,
     },
     sheet::SheetId,
     srd::srd,
@@ -39,19 +39,34 @@ const GLIDE_TIME: f32 = 0.16;
 /// Depois disso, um movimento sem resposta volta para o lugar.
 const PATIENCE: Duration = Duration::from_secs(4);
 
-/// Monstro arrastado da biblioteca.
-pub struct Dragged(pub u16);
+pub enum Dragged {
+    Creature(Seed),
+    Sheet(SheetId),
+}
+
+impl Dragged {
+    pub fn source(response: &Response, make: impl FnOnce() -> Self) {
+        if response.drag_started() {
+            response.dnd_set_drag_payload(make());
+        }
+        if response.dragged() {
+            response.ctx.set_cursor_icon(CursorIcon::Grabbing);
+        } else if response.hovered() {
+            response.ctx.set_cursor_icon(CursorIcon::Grab);
+        }
+    }
+}
 
 pub enum Ask {
     Act(Action),
+    Customize(Seed),
     Open(Tab),
-    /// Abre ao lado do mapa.
-    Beside(Tab),
     Notice(String),
     Good(String),
 }
 
 pub struct Context<'a> {
+    pub combat_visible: bool,
     /// Só existe no computador do mestre.
     pub host: Option<&'a HostSession>,
     pub people: &'a [Person],
@@ -305,15 +320,6 @@ impl Board {
         self.camera = None;
     }
 
-    /// Abre uma ferramenta do mestre sem tapar o mapa, se couber.
-    pub fn beside(&self, tab: Tab) -> Ask {
-        if self.area.is_some_and(|a| a.width() >= 760.0) {
-            Ask::Beside(tab)
-        } else {
-            Ask::Open(tab)
-        }
-    }
-
     pub fn turn_to(&mut self, tool: Tool) {
         self.tool = tool;
         self.path.clear();
@@ -442,13 +448,6 @@ impl Board {
         let pointer = pointer.map(|p| camera.to_map(area, p));
         self.keys(ui, &response, &scene, cx, out);
         self.work(ui, &response, &scene, camera, area, pointer, cx, out);
-        if let Some(dropped) = response.dnd_release_payload::<Dragged>()
-            && let (Some(at), Some(monster)) = (pointer, srd().monsters.get(usize::from(dropped.0)))
-        {
-            let (id, seeds) = (scene.id, [monster.seed(1)]);
-            cx.gm(out, |t| t.add_tokens(id, &seeds, whole(at), true));
-        }
-
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0.0, t.bg);
         let lens = Lens {
@@ -458,6 +457,50 @@ impl Board {
             t,
         };
         self.draw(ui, &lens, &scene, pointer, cx.host.is_some());
+        if cx.host.is_some()
+            && let Some(drag) = response.dnd_hover_payload::<Dragged>()
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        {
+            let at = whole(camera.to_map(area, pos));
+            let (name, look, size) = match drag.as_ref() {
+                Dragged::Creature(seed) => (seed.name.as_str(), seed.look, seed.size),
+                Dragged::Sheet(sheet) => {
+                    let style = self
+                        .list
+                        .library
+                        .sheets
+                        .get(sheet)
+                        .copied()
+                        .unwrap_or_default();
+                    (
+                        cx.sheets.name(*sheet).unwrap_or("Ficha"),
+                        style.look,
+                        style.size,
+                    )
+                }
+            };
+            let center = lens.at(point(scene.grid.snap(at, size)));
+            let side = (size.cells() * scene.grid.side() as f32 * camera.zoom).clamp(24.0, 120.0);
+            let rect = Rect::from_center_size(center, vec2(side, side));
+            crate::tokens::portrait(&painter, t, &mut self.images, rect, name, look);
+            painter.circle_stroke(center, side / 2.0, Stroke::new(2.0, t.accent_text));
+            if response.dnd_release_payload::<Dragged>().is_some() {
+                match drag.as_ref() {
+                    Dragged::Creature(seed) => {
+                        cx.gm(out, |t| {
+                            t.add_tokens(scene.id, std::slice::from_ref(seed), at, true)
+                        });
+                    }
+                    Dragged::Sheet(sheet) => {
+                        if self.sheet_tokens(*sheet) {
+                            out.push(Ask::Notice("Essa ficha já está na cena.".into()));
+                        } else {
+                            cx.gm(out, |t| t.add_sheet_token(scene.id, *sheet, at));
+                        }
+                    }
+                }
+            }
+        }
         if self.tiles.loading(&scene) {
             lens.painter.text(
                 area.center(),

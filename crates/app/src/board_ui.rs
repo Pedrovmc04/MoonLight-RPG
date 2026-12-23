@@ -243,13 +243,13 @@ impl Board {
             below = tools.response.rect.bottom() + space::XS;
         }
         right.min.y = below;
-        if self.combat.is_some() && !wide {
+        if self.combat.is_some() && !cx.combat_visible && !wide {
             // Em janela pequena, o turno vira uma linha embaixo e deixa o mapa à vista.
             let mut strip = area;
             strip.min.y = strip.max.y - STRIP;
             floating(ui, t, strip, "combat", |ui| self.turn_strip(ui, t, cx, out));
             right.max.y = strip.min.y - space::XS;
-        } else if self.combat.is_some() {
+        } else if self.combat.is_some() && !cx.combat_visible {
             let shown = ui.scope_builder(UiBuilder::new().max_rect(right).id_salt("turn"), |ui| {
                 floating(ui, t, right, "combat", |ui| {
                     ui.set_width(ui.available_width());
@@ -555,7 +555,7 @@ impl Board {
         }
     }
 
-    fn whose_turn(&self, gm: bool) -> String {
+    pub fn whose_turn(&self, gm: bool) -> String {
         let turn = self.combat.as_ref().and_then(|c| c.turn);
         match turn.and_then(|id| self.tokens.get(&id)) {
             Some(token) if token.mine && !gm => {
@@ -613,7 +613,7 @@ impl Board {
                     .on_hover_text("Abrir a lista do combate")
                     .clicked()
                 {
-                    out.push(self.beside(Tab::Combat));
+                    out.push(Ask::Open(Tab::Combat));
                 }
             });
         });
@@ -635,7 +635,7 @@ impl Board {
             };
             let list = ui.add(Label::new(bold(heading)).sense(Sense::click()));
             if list.on_hover_text("Abrir a lista do combate").clicked() {
-                out.push(self.beside(Tab::Combat));
+                out.push(Ask::Open(Tab::Combat));
             }
         });
         if combat.round > 0 {
@@ -654,8 +654,11 @@ impl Board {
                 {
                     cx.gm(out, |t| t.previous_turn());
                 }
-                if Btn::new(Kind::Ghost, "Lista").show(ui, t).clicked() {
-                    out.push(self.beside(Tab::Combat));
+                if Btn::icon_only(Icon::Swords, "Abrir a lista do combate")
+                    .show(ui, t)
+                    .clicked()
+                {
+                    out.push(Ask::Open(Tab::Combat));
                 }
             });
             return;
@@ -766,8 +769,9 @@ impl Board {
                 let join = Btn::new(Kind::Secondary, "Pôr no combate").icon(Icon::Swords);
                 if join.show(ui, t).clicked()
                     && let Some(scene) = &self.scene
+                    && cx.gm(out, |t| t.join_combat(scene.id, &ids)).is_some()
                 {
-                    cx.gm(out, |t| t.join_combat(scene.id, &ids));
+                    out.push(Ask::Open(Tab::Combat));
                 }
             }
             let group = Btn::new(Kind::Secondary, "Salvar encontro").icon(Icon::Group);
@@ -780,10 +784,20 @@ impl Board {
                 });
                 if made.is_some() {
                     out.push(Ask::Good(format!("“{name}” foi para os encontros.")));
-                    out.push(self.beside(Tab::Encounters));
+                    out.push(Ask::Open(Tab::Encounters));
                 }
             }
             if one {
+                if first.sheet.is_none()
+                    && Btn::icon_only(Icon::Pawn, "Salvar como token personalizado")
+                        .show(ui, t)
+                        .clicked()
+                    && let Some(seed) = cx
+                        .host
+                        .and_then(|h| h.table(|table| table.seeds_of(&ids).into_iter().next()))
+                {
+                    out.push(Ask::Customize(seed));
+                }
                 if let Some(sheet) = first.sheet {
                     if Btn::new(Kind::Secondary, "Abrir ficha")
                         .show(ui, t)
@@ -1212,8 +1226,8 @@ impl Board {
                 }
             });
         });
-        if open && gm {
-            self.token_bar(ui, t, cx, out);
+        if open && gm && !self.tokens.is_empty() {
+            self.token_bar(ui, t);
         }
     }
 
@@ -1333,51 +1347,9 @@ impl Board {
         });
     }
 
-    fn token_bar(&mut self, ui: &mut Ui, t: &Tokens, cx: &Context, out: &mut Vec<Ask>) {
-        let Some(scene) = self.scene.as_ref().map(|s| s.id) else {
-            return;
-        };
-        let middle = self.middle();
+    fn token_bar(&mut self, ui: &mut Ui, t: &Tokens) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::XS;
-            let new = Btn::new(Kind::Ghost, "Token").icon(Icon::Plus).show(ui, t);
-            if new.on_hover_text("Token novo no meio da tela").clicked() {
-                self.new_token(scene, middle, cx, out);
-            }
-            let sheets = Btn::new(Kind::Ghost, "Fichas")
-                .icon(Icon::Person)
-                .show(ui, t);
-            Popup::menu(&sheets).show(|ui| {
-                ui.set_max_width(260.0);
-                let mut any = false;
-                for (id, room) in &cx.sheets.all {
-                    if self.sheet_tokens(*id) {
-                        continue;
-                    }
-                    any = true;
-                    if Btn::new(Kind::Ghost, &room.sheet.name)
-                        .show(ui, t)
-                        .clicked()
-                    {
-                        cx.gm(out, |t| t.add_sheet_token(scene, *id, middle));
-                        ui.close();
-                    }
-                }
-                if !any {
-                    let text = "Todas as fichas da sala já estão nesta cena.";
-                    ui.add(Label::new(RichText::new(text).color(t.muted)).wrap());
-                }
-            });
-            for (icon, name, tab) in [
-                (Icon::Group, "Encontros", Tab::Encounters),
-                (Icon::Book, "Monstros", Tab::Library),
-                (Icon::Swords, "Combate", Tab::Combat),
-            ] {
-                if Btn::new(Kind::Ghost, name).icon(icon).show(ui, t).clicked() {
-                    out.push(self.beside(tab));
-                }
-            }
-            ui.separator();
             let list = ScrollArea::horizontal().id_salt("tokens");
             list.show(ui, |ui| {
                 let tokens: Vec<_> = self
@@ -1801,7 +1773,7 @@ fn ask_text(
     (done.0, done.1 || close)
 }
 
-fn read(path: &Path, limit: usize, out: &mut Vec<Ask>) -> Option<Vec<u8>> {
+pub fn read(path: &Path, limit: usize, out: &mut Vec<Ask>) -> Option<Vec<u8>> {
     let size = fs::metadata(path).map(|m| m.len());
     let bytes = match size {
         Ok(size) if size > limit as u64 => {

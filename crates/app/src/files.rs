@@ -18,6 +18,7 @@ use moonlight_core::{
 };
 
 use crate::{
+    board::{Board, Dragged},
     design::{Tokens, radius, space},
     dock::{Dock, Tab},
     documents::{Documents, access_icon, access_name},
@@ -116,7 +117,13 @@ impl Files {
             .collect()
     }
 
-    pub fn show(&mut self, ui: &mut Ui, t: &Tokens, cx: &Context) -> Option<Click> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        cx: &Context,
+        board: &mut Board,
+    ) -> Option<Click> {
         let mut click = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.label(bold("Na mesa"));
@@ -141,7 +148,7 @@ impl Files {
                 self.documents(ui, t, cx, searching, &mut click);
                 ui.add_space(space::L);
             }
-            self.sheets(ui, t, cx, searching, &mut click);
+            self.sheets(ui, t, cx, searching, &mut click, board);
             if cx.gm
                 && let Some(item) = DragAndDrop::payload::<Moving>(ui.ctx())
             {
@@ -303,6 +310,7 @@ impl Files {
         cx: &Context,
         searching: bool,
         click: &mut Option<Click>,
+        board: &mut Board,
     ) {
         ui.scope(|ui| {
             heading(ui, "Fichas", |ui| {
@@ -389,7 +397,10 @@ impl Files {
                     alert: waiting,
                     source: None,
                 };
-                if ui.push_id(id, |ui| row.show(ui, t)).inner {
+                if ui
+                    .push_id(id, |ui| row.show(ui, t, cx.gm.then_some((id, &mut *board))))
+                    .inner
+                {
                     *click = Some(Click::Open(Tab::Sheet(id)));
                 }
             }
@@ -426,7 +437,7 @@ fn folder_row(ui: &mut Ui, t: &Tokens, folder: &str, open: bool) -> egui::InnerR
         alert: false,
         source: None,
     };
-    ui.push_id(("folder", folder), |ui| row.show(ui, t))
+    ui.push_id(("folder", folder), |ui| row.show(ui, t, None))
 }
 
 fn drop_target(ui: &Ui, t: &Tokens, rect: Rect, folder: &str, click: &mut Option<Click>) {
@@ -516,7 +527,10 @@ fn local_row(
         indent,
         alert: false,
     };
-    if ui.push_id(("local", &path), |ui| row.show(ui, t)).inner {
+    if ui
+        .push_id(("local", &path), |ui| row.show(ui, t, None))
+        .inner
+    {
         *click = Some(Click::OpenLocal {
             folder: folder.into(),
             name: name.into(),
@@ -551,7 +565,7 @@ fn doc_row(
         indent,
         alert: false,
     };
-    if ui.push_id(doc.id, |ui| row.show(ui, t)).inner {
+    if ui.push_id(doc.id, |ui| row.show(ui, t, None)).inner {
         *click = Some(Click::Open(Tab::Doc(doc.id)));
     }
 }
@@ -568,10 +582,10 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
-    fn show(self, ui: &mut Ui, t: &Tokens) -> bool {
+    fn show(self, ui: &mut Ui, t: &Tokens, sheet: Option<(SheetId, &mut Board)>) -> bool {
         let height = ui.spacing().interact_size.y - space::XS;
         let size = vec2(ui.available_width(), height);
-        let sense = if self.source.is_some() {
+        let sense = if sheet.is_some() || self.source.is_some() {
             Sense::click_and_drag()
         } else {
             Sense::click()
@@ -593,6 +607,9 @@ impl Row<'_> {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
         }
+        if let Some((id, _)) = &sheet {
+            Dragged::source(&response, || Dragged::Sheet(*id));
+        }
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, self.active, self.label));
         if !ui.is_rect_visible(rect) {
             return false;
@@ -602,7 +619,8 @@ impl Row<'_> {
             ui.painter().rect_filled(rect, radius::M, fill);
         }
         focus_ring(ui, t, rect, &response);
-        let side = (height * 0.56).round();
+        let draggable = sheet.is_some();
+        let side = (height * if draggable { 0.84 } else { 0.56 }).round();
         let left = rect.left() + space::S + self.indent as f32 * space::L;
         let center = pos2(left + side / 2.0, rect.center().y);
         let mark = Rect::from_center_size(center, vec2(side, side));
@@ -612,7 +630,20 @@ impl Row<'_> {
             _ if self.active => t.accent_text,
             _ => t.muted,
         };
-        icons::paint(ui.painter(), mark, self.icon, ink);
+        if let Some((id, board)) = sheet
+            && let Some(style) = board.list.library.sheets.get(&id)
+        {
+            crate::tokens::portrait(
+                ui.painter(),
+                t,
+                &mut board.images,
+                mark,
+                self.name,
+                style.look,
+            );
+        } else {
+            icons::paint(ui.painter(), mark, self.icon, ink);
+        }
         let mut right = rect.right() - space::S;
         if self.alert {
             let center = pos2(right - side / 2.0, rect.center().y);
@@ -645,6 +676,11 @@ impl Row<'_> {
             format!("{}. Há mudanças para você aceitar ou recusar.", self.label)
         } else {
             self.label.to_owned()
+        };
+        let label = if draggable {
+            format!("{label}. Arraste para o mapa.")
+        } else {
+            label
         };
         response.on_hover_text(label).clicked()
     }

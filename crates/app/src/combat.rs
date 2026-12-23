@@ -1,24 +1,27 @@
-//! Abas de combate, encontros prontos e biblioteca do SRD.
+//! Combate, encontros e biblioteca do SRD nas barras laterais da mesa.
 
 use std::collections::HashMap;
 
-use eframe::egui::{Align, DragValue, Label, Layout, RichText, ScrollArea, Sense, Ui, vec2};
+use eframe::egui::{
+    Align, DragValue, Label, Layout, Popup, RichText, ScrollArea, Sense, Shape, Stroke, Ui, vec2,
+};
 use moonlight_core::{
     docs::fold,
     model::Action,
-    scene::{CombatView, EncounterId, Look, MAX_COUNT, MAX_NAME, Seed, Size, TokenId},
+    scene::{CombatView, EncounterId, LifeView, Look, MAX_COUNT, MAX_NAME, Seed, Size, TokenId},
     srd::{Monster, Spell, srd},
 };
 
 use crate::{
     board::{Ask, Board, Context, Dragged},
     board_ui::{numbers_form, roll_label},
-    design::{COLUMN, Tokens, space},
+    design::{self, COLUMN, Tokens, line, space},
     dock::Tab,
-    icons::Icon,
+    icons::{Icon, die_outline},
     images::Images,
     markdown::Page,
-    widgets::{Btn, Kind, bold, empty_state, field, message, segmented, title},
+    sheet_view,
+    widgets::{Btn, Kind, bold, empty_state, field, message, title},
 };
 
 /// O que o botão que passa a vez faz agora.
@@ -34,12 +37,13 @@ pub fn next_label(combat: &CombatView) -> &'static str {
 pub struct Extras {
     grouped: Grouped,
     initiative: HashMap<TokenId, i32>,
-    search: String,
-    spells: bool,
+    last_turn: Option<TokenId>,
+    monster_search: String,
+    spell_search: String,
     /// Resultado da última busca.
     found: Vec<u16>,
     found_for: Option<(String, bool)>,
-    pages: HashMap<Tab, Page>,
+    page: Page,
     /// Encontro em edição; sem número, é novo.
     draft: Option<Draft>,
 }
@@ -73,14 +77,62 @@ fn level(spell: &Spell) -> String {
     }
 }
 
+/// A iniciativa usa o mesmo contorno do d20 da conversa, inclusive quando é editável.
+fn initiative_die(
+    ui: &mut Ui,
+    t: &Tokens,
+    turn: bool,
+    height: f32,
+    number: impl FnOnce(&mut Ui) -> eframe::egui::Rect,
+) {
+    ui.scope(|ui| {
+        let die = ui.painter().add(Shape::Noop);
+        let (fill, edge, ink) = if turn {
+            (t.accent, t.accent, t.on_accent)
+        } else {
+            (t.surface, t.muted, t.text)
+        };
+        ui.visuals_mut().button_frame = false;
+        if !ui.memory(|m| m.has_focus(ui.next_auto_id())) {
+            ui.visuals_mut().override_text_color = Some(ink);
+        }
+        ui.style_mut().drag_value_text_style = design::strong();
+        ui.spacing_mut().interact_size.y = height;
+        let rect = number(ui);
+        ui.painter().set(
+            die,
+            Shape::convex_polygon(
+                die_outline(20, rect.center(), height * 0.45),
+                fill,
+                Stroke::new(line::THIN, edge),
+            ),
+        );
+    });
+}
+
+fn vitality(ui: &mut Ui, t: &Tokens, life: LifeView) {
+    let Some(portion) = life.part() else { return };
+    ui.horizontal(|ui| {
+        if let LifeView::Number(l) = life {
+            let value = format!("{} / {}", l.now, l.max);
+            ui.add(Label::new(RichText::new(value).small().color(t.muted)).wrap())
+                .on_hover_text("Vida");
+        }
+        let width = ui.available_width();
+        if width >= space::L {
+            sheet_view::bar(ui, t, portion, width);
+        }
+    });
+}
+
 impl Extras {
     pub fn combat(&mut self, ui: &mut Ui, t: &Tokens, board: &mut Board, cx: &Context) -> Vec<Ask> {
         let mut out = Vec::new();
         let gm = cx.host.is_some();
         let scene = board.scene.as_ref().map(|s| s.id);
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(COLUMN.min(ui.available_width()));
-            let Some(combat) = board.combat.clone() else {
+        let Some(combat) = board.combat.clone() else {
+            self.last_turn = None;
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 empty_state(
                     ui,
                     t,
@@ -97,43 +149,69 @@ impl Extras {
                         add_buttons(ui, t, board, cx, scene, &mut out);
                     });
                 }
-                return;
-            };
-            let heading = if combat.round == 0 {
-                "Combate preparado".to_owned()
+            });
+            return out;
+        };
+        // A ordem pode ser longa. Mantenha a rodada e os controles sempre à vista.
+        ui.scope(|ui| {
+            if combat.round == 0 {
+                ui.label(title("Preparação"));
             } else {
-                format!("Rodada {}", combat.round)
-            };
-            ui.label(title(heading));
+                ui.label(title(format!("Rodada {}", combat.round)));
+                ui.add(Label::new(bold(board.whose_turn(gm)).color(t.accent_text)).truncate());
+            }
             if let Some(scene) = scene.filter(|_| gm) {
                 ui.horizontal_wrapped(|ui| {
-                    if Btn::new(Kind::Primary, next_label(&combat))
-                        .show(ui, t)
-                        .clicked()
-                    {
-                        cx.gm(&mut out, |t| t.next_turn());
-                    }
-                    if combat.round > 0
-                        && Btn::new(Kind::Secondary, "Voltar um").show(ui, t).clicked()
-                    {
+                    ui.spacing_mut().item_spacing.x = space::XS;
+                    let back =
+                        Btn::icon_only(Icon::Previous, "Voltar um turno").enabled(combat.round > 0);
+                    if back.show(ui, t).clicked() {
                         cx.gm(&mut out, |t| t.previous_turn());
                     }
-                    if Btn::new(Kind::Ghost, "Encerrar").show(ui, t).clicked() {
-                        cx.gm(&mut out, |t| t.end_combat());
+                    let icon = if combat.round == 0 || combat.waiting {
+                        Icon::Play
+                    } else {
+                        Icon::Next
+                    };
+                    let next = Btn::icon_only(icon, next_label(&combat)).kind(Kind::Primary);
+                    if next.show(ui, t).clicked() {
+                        cx.gm(&mut out, |t| t.next_turn());
                     }
-                });
-                ui.add_space(space::S);
-                ui.horizontal_wrapped(|ui| {
-                    let grouped = self.grouped.0;
-                    for (label, players) in [("Rolar criaturas", false), ("Rolar todos", true)] {
-                        let roll = Btn::new(Kind::Secondary, label).icon(Icon::Die);
-                        if roll.show(ui, t).clicked() {
-                            cx.gm(&mut out, |t| t.roll_initiative(grouped, players));
+                    let roll = Btn::icon_only(Icon::Die, "Rolar iniciativa").show(ui, t);
+                    Popup::menu(&roll).show(|ui| {
+                        ui.checkbox(&mut self.grouped.0, "Iguais rolam juntos");
+                        for (label, players) in [("Rolar criaturas", false), ("Rolar todos", true)]
+                        {
+                            if Btn::new(Kind::Ghost, label).show(ui, t).clicked() {
+                                cx.gm(&mut out, |t| t.roll_initiative(self.grouped.0, players));
+                                ui.close();
+                            }
                         }
-                    }
-                    ui.checkbox(&mut self.grouped.0, "Iguais rolam juntos");
+                    });
+                    let add = Btn::icon_only(Icon::Plus, "Adicionar ao combate").show(ui, t);
+                    Popup::menu(&add).show(|ui| {
+                        add_buttons(ui, t, board, cx, scene, &mut out);
+                    });
+                    let end = Btn::icon_only(Icon::Stop, "Encerrar combate").show(ui, t);
+                    Popup::menu(&end).show(|ui| {
+                        if Btn::new(Kind::Danger, "Encerrar combate")
+                            .show(ui, t)
+                            .clicked()
+                        {
+                            cx.gm(&mut out, |t| t.end_combat());
+                            ui.close();
+                        }
+                    });
                 });
-                ui.horizontal_wrapped(|ui| add_buttons(ui, t, board, cx, scene, &mut out));
+            } else if combat.round > 0
+                && combat
+                    .turn
+                    .is_some_and(|id| board.tokens.get(&id).is_some_and(|token| token.mine))
+            {
+                let end = Btn::new(Kind::Primary, "Terminar turno").enabled(cx.connected);
+                if end.show(ui, t).clicked() {
+                    out.push(Ask::Act(Action::EndTurn));
+                }
             }
             if combat.waiting {
                 let label = combat.label.to_lowercase();
@@ -144,63 +222,69 @@ impl Extras {
                 };
                 message(ui, Icon::Die, t.accent_text, text);
             }
-            ui.add_space(space::S);
+        });
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for fighter in &combat.fighters {
                 let id = fighter.token;
                 let turn = combat.turn == Some(id);
-                ui.push_id(id, |ui| {
-                    let frame = if turn {
-                        t.raised_frame().fill(t.tint)
-                    } else {
-                        t.raised_frame()
-                    };
+                let card = ui.push_id(id, |ui| {
+                    let mut frame = t.raised_frame().inner_margin(space::XS);
+                    if turn {
+                        frame = frame.fill(t.tint).stroke((line::THIN, t.accent_text));
+                    }
                     frame.show(ui, |ui| {
-                        let height = ui.spacing().interact_size.y;
+                        ui.spacing_mut().item_spacing = vec2(space::XS, space::XS);
+                        let height = ui.spacing().interact_size.y.max(space::XXL + space::XS);
                         let size = vec2(ui.available_width(), height);
                         let row = Layout::right_to_left(Align::Center);
                         ui.allocate_ui_with_layout(size, row, |ui| {
                             if gm {
-                                let out_of = Btn::icon_only(Icon::Close, "Tirar do combate");
-                                if out_of.show(ui, t).clicked() {
+                                ui.spacing_mut().interact_size.y = space::XL;
+                                let remove = Btn::icon_only(Icon::Close, "Tirar do combate");
+                                if remove.show(ui, t).clicked() {
                                     cx.gm(&mut out, |t| t.leave_combat(id));
                                 }
                             } else if fighter.mine && fighter.initiative.is_none() {
                                 let label = roll_label(&combat.label);
-                                let roll = Btn::new(Kind::Primary, &label);
-                                if roll.icon(Icon::Die).show(ui, t).clicked() {
+                                let roll = Btn::icon_only(Icon::Die, &label).kind(Kind::Primary);
+                                if roll.enabled(cx.connected).show(ui, t).clicked() {
                                     out.push(Ask::Act(Action::RollInitiative(id)));
                                 }
                             }
-                            let token = board.tokens.get(&id);
-                            if let Some(moonlight_core::scene::LifeView::Number(l)) =
-                                token.map(|t| &t.life)
-                            {
-                                ui.label(
-                                    RichText::new(format!("{} de {}", l.now, l.max)).color(t.muted),
-                                )
-                                .on_hover_text("Vida");
-                            }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                if gm {
-                                    let now = fighter.initiative;
-                                    self.initiative_box(ui, id, now, &combat.label, cx, &mut out);
-                                } else {
-                                    let n = fighter.initiative.map(|n| n.to_string());
-                                    ui.add_sized(
-                                        [36.0, height],
-                                        Label::new(bold(n.unwrap_or_else(|| "?".into()))),
-                                    );
-                                }
-                                let name = fighter.name.as_deref().unwrap_or("Criatura");
-                                let text = if turn {
-                                    bold(name).color(t.text)
-                                } else {
-                                    RichText::new(name)
-                                };
-                                let name = Label::new(text).truncate().sense(Sense::click());
-                                if ui.add(name).clicked() {
-                                    board.look_at_token(id);
-                                }
+                                initiative_die(ui, t, turn, height, |ui| {
+                                    if gm {
+                                        self.initiative_box(
+                                            ui,
+                                            id,
+                                            fighter.initiative,
+                                            &combat.label,
+                                            cx,
+                                            &mut out,
+                                        )
+                                    } else {
+                                        let n = fighter.initiative.map(|n| n.to_string());
+                                        let text = bold(n.unwrap_or_else(|| "?".into()));
+                                        ui.add_sized([height, height], Label::new(text)).rect
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.spacing_mut().interact_size.y = 0.0;
+                                    let name = fighter.name.as_deref().unwrap_or("Criatura");
+                                    let text = if turn {
+                                        bold(name).color(t.text)
+                                    } else {
+                                        RichText::new(name)
+                                    };
+                                    let label = Label::new(text).wrap().sense(Sense::click());
+                                    if ui.add(label).on_hover_text("Localizar no mapa").clicked() {
+                                        board.look_at_token(id);
+                                    }
+                                    if let Some(token) = board.tokens.get(&id) {
+                                        vitality(ui, t, token.life);
+                                    }
+                                });
                             });
                         });
                         let conditions = board.tokens.get(&id).map(|t| &t.conditions);
@@ -209,12 +293,16 @@ impl Extras {
                                 Some(n) => format!("{} ({n})", c.name),
                                 None => c.name.clone(),
                             };
-                            ui.label(RichText::new(text).small().color(t.warn));
+                            ui.add(Label::new(RichText::new(text).small().color(t.warn)).wrap());
                         }
                     });
                 });
+                if turn && self.last_turn != combat.turn {
+                    card.response.scroll_to_me(None);
+                }
             }
         });
+        self.last_turn = combat.turn;
         out
     }
 
@@ -226,7 +314,7 @@ impl Extras {
         name: &str,
         cx: &Context,
         out: &mut Vec<Ask>,
-    ) {
+    ) -> eframe::egui::Rect {
         let mut value = self
             .initiative
             .get(&id)
@@ -239,7 +327,7 @@ impl Extras {
             drag.custom_formatter(move |n, _| if empty { "?".into() } else { n.to_string() });
         let height = ui.spacing().interact_size.y;
         let r = ui
-            .add_sized([44.0, height], drag)
+            .add_sized([height, height], drag)
             .on_hover_text(format!("{name}. Clique para escrever."));
         if r.changed() {
             self.initiative.insert(id, value);
@@ -250,6 +338,7 @@ impl Extras {
         {
             cx.gm(out, |t| t.set_initiative(id, Some(value)));
         }
+        r.rect
     }
 
     pub fn encounters(&mut self, ui: &mut Ui, t: &Tokens, board: &Board, cx: &Context) -> Vec<Ask> {
@@ -379,7 +468,7 @@ impl Extras {
                     monster: None,
                 });
             }
-            let open = Btn::new(Kind::Secondary, "Da biblioteca").icon(Icon::Book);
+            let open = Btn::icon_only(Icon::Monster, "Monstros");
             let hint = "Na biblioteca, use “Pôr no encontro”.";
             if open.show(ui, t).on_hover_text(hint).clicked() {
                 out.push(Ask::Open(Tab::Library));
@@ -407,23 +496,16 @@ impl Extras {
     }
 
     /// Lista com busca. O jogador só vê as magias: os números dos monstros são do mestre.
-    pub fn library(&mut self, ui: &mut Ui, t: &Tokens, board: &Board, cx: &Context) -> Vec<Ask> {
+    pub fn library(&mut self, ui: &mut Ui, t: &Tokens, cx: &Context, spells: bool) -> Vec<Ask> {
         let mut out = Vec::new();
-        let gm = cx.host.is_some();
-        if gm {
-            let kinds = [(false, "Monstros", "Monstros"), (true, "Magias", "Magias")];
-            segmented(ui, t, &mut self.spells, &kinds);
+        let spells = spells || cx.host.is_none();
+        let (query, hint) = if spells {
+            (&mut self.spell_search, "Magia, escola ou classe (inglês)")
         } else {
-            self.spells = true;
-        }
-        let spells = self.spells;
-        let hint = if spells {
-            "Buscar por nome, escola ou classe, em inglês"
-        } else {
-            "Buscar por nome, tipo ou ND, em inglês"
+            (&mut self.monster_search, "Monstro, tipo ou ND (inglês)")
         };
-        field(ui, &mut self.search, hint, 60);
-        let key = (fold(self.search.trim()), spells);
+        field(ui, query, hint, 60);
+        let key = (fold(query.trim()), spells);
         if self.found_for.as_ref() != Some(&key) {
             self.found = search(&key.0, spells);
             self.found_for = Some(key);
@@ -452,7 +534,7 @@ impl Extras {
                     let layout = Layout::right_to_left(Align::Center);
                     ui.allocate_ui_with_layout(size, layout, |ui| {
                         if !spells {
-                            self.monster_buttons(ui, t, board, cx, at, true, &mut out);
+                            self.monster_buttons(ui, t, at, true, &mut out);
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let sense = if spells {
@@ -478,7 +560,7 @@ impl Extras {
                                 .max_rect(inner)
                                 .layout(Layout::left_to_right(Align::Center));
                             ui.scope_builder(inside, |ui| {
-                                ui.add(Label::new(name).selectable(false));
+                                ui.add(Label::new(name).truncate().selectable(false));
                                 let detail = RichText::new(detail).small().color(t.muted);
                                 ui.add(Label::new(detail).truncate().selectable(false));
                             });
@@ -486,11 +568,12 @@ impl Extras {
                                 out.push(Ask::Open(tab));
                             }
                             if !spells {
-                                line.dnd_set_drag_payload(Dragged(at));
-                                if line.dragged() {
-                                    ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::Grabbing);
-                                }
-                                line.on_hover_text("Clique para abrir. Arraste para a cena.");
+                                Dragged::source(&line, || {
+                                    Dragged::Creature(srd().monsters[usize::from(at)].seed(1))
+                                });
+                                line.on_hover_text(
+                                    "Clique para abrir. Arraste para a cena como token oculto.",
+                                );
                             }
                         });
                     });
@@ -501,13 +584,10 @@ impl Extras {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn monster_buttons(
         &mut self,
         ui: &mut Ui,
         t: &Tokens,
-        board: &Board,
-        cx: &Context,
         at: u16,
         compact: bool,
         out: &mut Vec<Ask>,
@@ -530,31 +610,16 @@ impl Extras {
             }
             out.push(Ask::Good(format!("{} entrou no encontro.", monster.name)));
         }
-        if let Some(scene) = &board.scene {
-            let place = make(Icon::Plus, "Pôr na cena, oculto");
-            if place.show(ui, t).clicked() {
-                let (id, middle) = (scene.id, board.middle());
-                let seeds = [monster.seed(1)];
-                if cx
-                    .gm(out, |t| t.add_tokens(id, &seeds, middle, true))
-                    .is_some()
-                {
-                    let text = format!("{} está na cena, oculto dos jogadores.", monster.name);
-                    out.push(Ask::Good(text));
-                }
-            }
+        if make(Icon::Pawn, "Criar token personalizado")
+            .show(ui, t)
+            .clicked()
+        {
+            out.push(Ask::Customize(monster.seed(1)));
         }
     }
 
     /// Descrição de um monstro ou de uma magia.
-    pub fn entry(
-        &mut self,
-        ui: &mut Ui,
-        t: &Tokens,
-        tab: Tab,
-        board: &Board,
-        cx: &Context,
-    ) -> Vec<Ask> {
+    pub fn entry(&mut self, ui: &mut Ui, t: &Tokens, tab: Tab, cx: &Context) -> Vec<Ask> {
         let mut out = Vec::new();
         let (name, page, body) = match tab {
             Tab::Monster(at) if cx.host.is_some() => {
@@ -573,16 +638,19 @@ impl Extras {
         };
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(COLUMN.min(ui.available_width()));
-            ui.label(title(name));
             if let Tab::Monster(at) = tab {
+                let handle = ui.add(Label::new(title(name)).selectable(false).sense(Sense::drag()));
+                Dragged::source(&handle, || Dragged::Creature(srd().monsters[usize::from(at)].seed(1)));
+                handle.on_hover_text("Arraste para a cena como token oculto.");
                 ui.horizontal_wrapped(|ui| {
-                    self.monster_buttons(ui, t, board, cx, at, false, &mut out);
+                    self.monster_buttons(ui, t, at, false, &mut out);
                 });
+            } else {
+                ui.label(title(name));
             }
             ui.add_space(space::S);
-            let page_view = self.pages.entry(tab).or_default();
             // Estes textos não têm imagem nem link.
-            ui.scope(|ui| page_view.show(ui, t, body, &mut Images::default(), &|_| true, false));
+            ui.scope(|ui| self.page.show(ui, t, body, &mut Images::default(), &|_| true, false));
             ui.add_space(space::L);
             let credit = format!(
                 "System Reference Document 5.2.1, página {page}, em inglês como no original. CC-BY-4.0; o crédito completo está em Configurações."
@@ -590,19 +658,6 @@ impl Extras {
             ui.add(Label::new(RichText::new(credit).small().color(t.muted)).wrap());
         });
         out
-    }
-
-    /// Esquece as páginas de abas fechadas.
-    pub fn keep(&mut self, open: impl Fn(Tab) -> bool) {
-        self.pages.retain(|tab, _| open(*tab));
-    }
-}
-
-pub fn entry_name(tab: Tab) -> Option<&'static str> {
-    match tab {
-        Tab::Monster(at) => srd().monsters.get(usize::from(at)).map(|m| &*m.name),
-        Tab::Spell(at) => srd().spells.get(usize::from(at)).map(|s| &*s.name),
-        _ => None,
     }
 }
 
@@ -648,10 +703,7 @@ fn add_buttons(
     };
     let chosen: Vec<_> = board.selected.iter().copied().collect();
     let all: Vec<_> = board.tokens.keys().copied().collect();
-    for (label, ids) in [
-        ("Adicionar escolhidos", chosen),
-        ("Adicionar todos da cena", all),
-    ] {
+    for (label, ids) in [("Adicionar seleção", chosen), ("Todos da cena", all)] {
         let ids: Vec<_> = ids.into_iter().filter(|id| !fighting(id)).collect();
         let add = Btn::new(Kind::Ghost, label).enabled(!ids.is_empty());
         if add.show(ui, t).clicked() && !ids.is_empty() {

@@ -918,10 +918,14 @@ impl Store {
         done
     }
 
-    pub fn delete_sheet(&mut self, id: SheetId) -> Result<()> {
+    pub fn delete_sheet(&mut self, id: SheetId, library: &scene::TokenLibrary) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM sheets WHERE id = ?1", [id.0 as i64])?;
         tx.execute("DELETE FROM proposals WHERE sheet = ?1", [id.0 as i64])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('token_library', ?1)",
+            [json(library)],
+        )?;
         Ok(tx.commit()?)
     }
 
@@ -973,6 +977,7 @@ pub enum BoardRow<'a> {
     NoMark(MarkId),
     Encounter(&'a Encounter),
     NoEncounter(EncounterId),
+    TokenLibrary(&'a scene::TokenLibrary),
     Active(Option<SceneId>),
     Combat(Option<&'a Combat>),
     LifeRule(LifeRule),
@@ -993,6 +998,7 @@ pub struct SavedBoard {
     pub tokens: Vec<MapToken>,
     pub marks: Vec<Mark>,
     pub encounters: Vec<Encounter>,
+    pub library: scene::TokenLibrary,
     pub active: Option<SceneId>,
     pub combat: Option<Combat>,
     pub life_rule: LifeRule,
@@ -1048,6 +1054,10 @@ impl Store {
             tokens: all(&self.db, "tokens")?,
             marks: all(&self.db, "marks")?,
             encounters: all(&self.db, "encounters")?,
+            library: text("token_library")?
+                .map(|json| serde_json::from_str(&json).map_err(|_| StoreError::NotARoom))
+                .transpose()?
+                .unwrap_or_default(),
             active: meta::<i64>(&self.db, "active_scene")?.map(|id| SceneId(id as u64)),
             // Um combate ilegível não pode impedir a sala de abrir.
             combat: text("combat")?.and_then(|t| serde_json::from_str(&t).ok()),
@@ -1112,6 +1122,7 @@ impl Store {
                     params![e.id.0 as i64, json(e)],
                 )?,
                 BoardRow::NoEncounter(id) => drop("encounters", id.0)?,
+                BoardRow::TokenLibrary(library) => set("token_library", &json(library))?,
                 BoardRow::Active(Some(id)) => set("active_scene", &(id.0 as i64))?,
                 BoardRow::Active(None) => unset("active_scene")?,
                 BoardRow::Combat(Some(c)) => set("combat", &json(c))?,
@@ -1434,6 +1445,15 @@ impl Store {
             }
             rows.push(BoardRow::Encounter(encounter));
         }
+        if board
+            .library
+            .presets
+            .values()
+            .any(|p| p.seed.count != 1 || !p.seed.fits())
+        {
+            return Err(bad("um token personalizado está"));
+        }
+        rows.push(BoardRow::TokenLibrary(&board.library));
         if let Some(combat) = &board.combat {
             if combat.fighters.len() > scene::MAX_TOKENS {
                 return Err(bad("o combate está"));

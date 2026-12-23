@@ -618,7 +618,7 @@ fn center_of(grid: &Grid, q: i32, r: i32) -> Pos2 {
 }
 
 /// Inicial, com o número do fim do nome: “Goblin 12” vira “G12”.
-fn initials(name: Option<&str>) -> String {
+pub fn initials(name: Option<&str>) -> String {
     let Some(name) = name else {
         return "?".into();
     };

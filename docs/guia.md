@@ -30,9 +30,18 @@
 - **Cenas:** a aba "Cena principal" mostra o mapa. O mestre cria quantas quiser na barra de
   baixo, prepara sem ninguém ver e clica em "Mostrar aos jogadores". A roda do mouse aproxima
   e arrastar o fundo move o mapa.
-- **Tokens:** arraste para mover. Cada jogador só move os seus. O mestre põe tokens pelas
-  fichas, pela biblioteca ou por encontros prontos, e decide se a vida aparece em número,
-  em barra ou não aparece.
+- **Tokens na cena** — O mestre arrasta o nome de uma ficha da esquerda ou de um monstro
+  da direita até o ponto desejado no mapa. Um clique no nome abre a ficha ou descrição.
+  Se outra aba ocupar o centro, o mapa volta ao começar o arraste.
+  A ficha entra visível, uma vez por cena. Monstros e tokens personalizados entram
+  ocultos e podem ser usados várias vezes. Cada jogador só move os próprios tokens.
+- **Meus tokens** — Na barra direita, abra o peão e use + para criar um NPC ou monstro
+  com nome, retrato, cor, tamanho e atributos. O peão ao lado de um monstro cria uma
+  cópia personalizável. Para reaproveitar um token sem ficha que já está no mapa,
+  selecione-o e clique no peão ao lado de “Salvar encontro”. Os modelos ficam guardados na sala.
+- **Retrato da ficha** — Na ficha aberta, o mestre usa o peão para escolher uma imagem
+  PNG ou JPEG, uma cor e um tamanho. Também pode copiar a aparência de um token salvo.
+  A alteração vale para todas as cenas da sala e mantém os dados ligados à ficha.
 - **Ferramentas:** régua por trechos, áreas de magia, desenho, texto e sinal. Ctrl+Z e Ctrl+Y
   desfazem e refazem o que o mestre fez.
 - **Névoa:** o mestre cobre e revela com pincel, retângulo, círculo ou polígono.
@@ -41,8 +50,14 @@
   secretas. "Luzes" põe tochas e lampiões. Em "Editar" no token, diga até onde ele enxerga no
   escuro e se leva uma luz. "Ver como ele" mostra ao mestre o que aquele token alcança. O que
   já foi visto fica na memória, mais apagado, sem mostrar quem está lá agora.
-- **Combate:** iniciativa em grupo ou manual, turnos, rodadas, dano, cura e condições com
-  duração. Quem joga recebe um aviso na sua vez.
+- **Barras laterais** — Passe o mouse sobre um ícone para ver sua função. À esquerda, o
+  livro mostra pessoas, documentos e fichas. As espadas abrem o combate. À direita,
+  o balão mostra a conversa e os dados, e a varinha abre as magias. O mestre também
+  encontra os encontros no grupo de círculos e os monstros no ícone com chifres.
+- **Combate** — Selecione os tokens no mapa e clique em “Pôr no combate”. Nas espadas,
+  use o dado para rolar a iniciativa ou clique no número ao lado de cada nome para
+  editá-lo. O botão de iniciar passa a avançar os turnos. Clique no nome de um
+  participante para localizá-lo no mapa. Quem joga recebe um aviso na sua vez.
 - **Som:** na aba "Som", o mestre adiciona arquivos do computador (MP3, M4A, WAV ou FLAC)
   e monta listas com repetição e transição. Todos ouvem o mesmo ponto da música, e cada um
   escolhe o próprio volume. Use só o que você pode tocar para o grupo.

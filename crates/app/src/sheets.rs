@@ -29,6 +29,7 @@ pub enum Request {
     Act(Action),
     /// Só o mestre.
     Assign(SheetId, Option<PlayerId>),
+    Token(SheetId),
     Delete(SheetId),
     Decide(SheetId, u64, Vec<bool>),
     Open(SheetId),
@@ -233,6 +234,12 @@ impl Sheets {
             }
             if !cx.gm {
                 return;
+            }
+            if Btn::icon_only(Icon::Pawn, "Personalizar token da ficha")
+                .show(ui, t)
+                .clicked()
+            {
+                out.push(Request::Token(id));
             }
             let mut owner = room.owner;
             let name = |o: Option<PlayerId>| {

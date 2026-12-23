@@ -17,9 +17,10 @@ use crate::{
     scene::{
         BoardUpdate, Combat, CombatView, Condition, Encounter, EncounterId, Fighter, FighterView,
         Fog, FogShape, Life, LifeRule, LifeView, MAX_ENCOUNTERS, MAX_LIFE, MAX_MARKS,
-        MAX_PLAYER_MARKS, MAX_SCENES, MAX_TOKENS, Mark, MarkId, MarkView, Pt, Scene, SceneError,
-        SceneId, SceneView, Seed, Shape, Size, Token, TokenId, TokenView, check_map, cut_tile,
-        decode_map, portrait, tile_count, tile_mark, tile_rect,
+        MAX_PLAYER_MARKS, MAX_SCENES, MAX_TOKENS, Mark, MarkId, MarkView, PresetId, Pt, Scene,
+        SceneError, SceneId, SceneView, Seed, Shape, Size, Token, TokenId, TokenLibrary,
+        TokenPreset, TokenStyle, TokenView, check_map, cut_tile, decode_map, portrait, tile_count,
+        tile_mark, tile_rect,
     },
     sheet::{
         Computed, Value,
@@ -219,6 +220,7 @@ pub(super) struct Boards {
     tokens: BTreeMap<TokenId, Token>,
     marks: BTreeMap<MarkId, Mark>,
     encounters: BTreeMap<EncounterId, Encounter>,
+    pub(super) library: Arc<TokenLibrary>,
     /// A cena que os jogadores veem.
     active: Option<SceneId>,
     /// A cena que o mestre tem aberta.
@@ -267,6 +269,7 @@ impl Boards {
             marks: marks.map(|m| (m.id, m)).collect(),
             tokens,
             encounters: saved.encounters.into_iter().map(|e| (e.id, e)).collect(),
+            library: Arc::new(saved.library),
             active,
             // Sem cena aberta, o mestre volta para a primeira que preparou.
             looking: active.or_else(|| scenes.values().min_by_key(|s| s.order).map(|s| s.id)),
@@ -302,7 +305,15 @@ impl Boards {
         let maps = self.scenes.values().filter_map(|s| s.map);
         let tokens = self.tokens.values().filter_map(|t| t.look.image);
         let seeds = self.encounters.values().flat_map(|e| &e.seeds);
-        maps.chain(tokens).chain(seeds.filter_map(|s| s.look.image))
+        maps.chain(tokens)
+            .chain(seeds.filter_map(|s| s.look.image))
+            .chain(
+                self.library
+                    .presets
+                    .values()
+                    .filter_map(|p| p.seed.look.image),
+            )
+            .chain(self.library.sheets.values().filter_map(|s| s.look.image))
     }
 }
 
@@ -320,6 +331,7 @@ pub struct SceneList {
     pub active: Option<SceneId>,
     pub looking: Option<SceneId>,
     pub encounters: Vec<Encounter>,
+    pub library: Arc<TokenLibrary>,
     pub life_rule: LifeRule,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -541,6 +553,7 @@ impl Table {
             active: self.boards.active,
             looking: self.boards.looking,
             encounters,
+            library: self.boards.library.clone(),
             life_rule: self.boards.life_rule,
             can_undo: !self.boards.undo.is_empty(),
             can_redo: !self.boards.redo.is_empty(),
@@ -634,6 +647,16 @@ impl Table {
 /// Mudanças: tudo passa por `commit`, que grava, aplica e lembra para desfazer.
 impl Table {
     fn commit(&mut self, edits: Vec<Edit>, remember: bool) -> Result<()> {
+        self.commit_with_library(edits, remember, None)
+    }
+
+    // Aparência da ficha e tokens já colocados mudam na mesma transação.
+    fn commit_with_library(
+        &mut self,
+        edits: Vec<Edit>,
+        remember: bool,
+        library: Option<TokenLibrary>,
+    ) -> Result<()> {
         let edits: Vec<_> = edits
             .into_iter()
             .filter(|e| match e {
@@ -649,10 +672,13 @@ impl Table {
                 Edit::Light(_, a, b) => a != b,
             })
             .collect();
-        if edits.is_empty() {
+        if edits.is_empty() && library.is_none() {
             return Ok(());
         }
         let mut rows = Vec::new();
+        if let Some(library) = &library {
+            rows.push(BoardRow::TokenLibrary(library));
+        }
         // A cena vem antes do que mora nela.
         for edit in &edits {
             match edit {
@@ -686,6 +712,9 @@ impl Table {
             });
         }
         self.store.save_board(&rows)?;
+        if let Some(library) = library {
+            self.boards.library = Arc::new(library);
+        }
         for edit in &edits {
             match edit.clone() {
                 Edit::Token(id, _, t) => put(&mut self.boards.tokens, id, t),
@@ -1140,33 +1169,87 @@ impl Table {
         Ok(ids)
     }
 
+    pub fn save_preset(&mut self, id: Option<PresetId>, preset: TokenPreset) -> Result<PresetId> {
+        if preset.seed.count != 1 || !preset.seed.fits() {
+            return Err(SceneError::BadValue.into());
+        }
+        let mut library = (*self.boards.library).clone();
+        let id = id.unwrap_or_else(PresetId::random);
+        library.presets.insert(id, preset);
+        self.commit_with_library(vec![], false, Some(library))?;
+        Ok(id)
+    }
+
+    pub fn delete_preset(&mut self, id: PresetId) -> Result<()> {
+        let mut library = (*self.boards.library).clone();
+        library.presets.remove(&id);
+        self.commit_with_library(vec![], false, Some(library))
+    }
+
+    pub fn set_sheet_token(&mut self, sheet: SheetId, style: TokenStyle) -> Result<()> {
+        if !self.sheets.contains_key(&sheet) {
+            return Err(GmError::UnknownSheet);
+        }
+        let mut library = (*self.boards.library).clone();
+        library.sheets.insert(sheet, style);
+        let mut edits = Vec::new();
+        for old in self
+            .boards
+            .tokens
+            .values()
+            .filter(|t| t.sheet == Some(sheet))
+        {
+            let mut new = old.clone();
+            new.look = style.look;
+            if old.size != style.size {
+                new.size = style.size;
+                new.at = self.scene(old.scene)?.grid.snap(old.at, style.size);
+            }
+            edits.push(Edit::Token(old.id, Some(old.clone()), Some(new)));
+        }
+        self.commit_with_library(edits, false, Some(library))
+    }
+
+    /// Fichas antigas podem ter só a aparência de um token em outra cena.
+    pub fn sheet_token_style(&self, sheet: SheetId) -> Option<TokenStyle> {
+        let room = self.sheets.get(&sheet)?;
+        if let Some(style) = self.boards.library.sheets.get(&sheet) {
+            return Some(*style);
+        }
+        if let Some(t) = self.boards.tokens.values().find(|t| t.sheet == Some(sheet)) {
+            return Some(TokenStyle {
+                size: t.size,
+                look: t.look,
+            });
+        }
+        let mut style = TokenStyle::default();
+        if room.owner.is_some() {
+            style.look.color = [0x2F, 0x6F, 0xC4];
+        }
+        Some(style)
+    }
+
     /// Token de uma ficha da sala: nome, dono, vida e iniciativa vêm dela.
     pub fn add_sheet_token(&mut self, id: SceneId, sheet: SheetId, at: Pt) -> Result<TokenId> {
         let scene = self.scene(id)?.clone();
+        if self.tokens_in(id).any(|t| t.sheet == Some(sheet)) {
+            return Err(SceneError::BadValue.into());
+        }
         if self.tokens_in(id).count() >= MAX_TOKENS {
             return Err(SceneError::TooMany.into());
         }
         let room = self.sheets.get(&sheet).ok_or(GmError::UnknownSheet)?;
         // Quem já está em outra cena leva a imagem junto.
         let known = self.boards.tokens.values().find(|t| t.sheet == Some(sheet));
-        let color = match room.owner {
-            Some(_) => [0x2F, 0x6F, 0xC4],
-            None => Default::default(),
-        };
-        let look = match (known, room.owner) {
-            (Some(t), _) => t.look,
-            (None, Some(_)) => crate::scene::Look { image: None, color },
-            (None, None) => Default::default(),
-        };
-        let size = known.map_or_else(Size::default, |t| t.size);
+        let style = self.sheet_token_style(sheet).ok_or(GmError::UnknownSheet)?;
         let token = Token {
             id: TokenId::random(),
             scene: id,
             name: room.sheet.name.clone(),
             named: true,
-            at: self.free_spot(&scene, at, size, &[]),
-            size,
-            look,
+            at: self.free_spot(&scene, at, style.size, &[]),
+            size: style.size,
+            look: style.look,
             hidden: false,
             sheet: Some(sheet),
             owner: None,
@@ -2109,6 +2192,77 @@ mod tests {
         t.undo().unwrap();
         t.redo().unwrap();
         assert!(t.find_token(hero).is_some());
+    }
+
+    #[test]
+    fn portraits_and_sheet_defaults_survive_without_placed_tokens() {
+        let (mut t, _rx, _dir) = table();
+        let scene = t.new_scene("Bosque").unwrap();
+        let template = t
+            .catalog
+            .latest(crate::sheet::catalog::FIRST_SYSTEM)
+            .unwrap()
+            .reference();
+        t.act(
+            PersonId::Gm,
+            Action::NewSheet {
+                template,
+                name: "Lia".into(),
+                owner: None,
+            },
+        )
+        .unwrap();
+        let sheet = *t.sheets.keys().next().unwrap();
+        let id = t.add_sheet_token(scene, sheet, Pt::new(100, 100)).unwrap();
+        assert!(t.add_sheet_token(scene, sheet, Pt::new(500, 500)).is_err());
+        let style = TokenStyle {
+            size: Size::Large,
+            look: crate::scene::Look {
+                image: Some(t.add_portrait(&map()).unwrap()),
+                color: [8, 50, 60],
+            },
+        };
+        t.set_sheet_token(sheet, style).unwrap();
+        assert_eq!(t.find_token(id).unwrap().look, style.look);
+        t.delete_tokens(&[id]).unwrap();
+        let mut npc = seed("Guarda", 1);
+        npc.look.image = Some(t.add_portrait(&map()).unwrap());
+        let preset = TokenPreset {
+            kind: crate::scene::PresetKind::Npc,
+            seed: npc,
+        };
+        let key = t.save_preset(None, preset.clone()).unwrap();
+        let copy_dir = tempfile::tempdir().unwrap();
+        let file = copy_dir.path().join("sala.moonlight");
+        t.store.export(&file).unwrap();
+        let imported = crate::store::import_room(&copy_dir.path().join("salas"), &file).unwrap();
+        let copy = Store::open(&imported.path).unwrap();
+        assert_eq!(copy.board().unwrap().library, *t.scene_list().library);
+        assert!(
+            copy.image(preset.seed.look.image.unwrap())
+                .unwrap()
+                .is_some()
+        );
+        let path = t.path().to_owned();
+        drop(t);
+        let (events, _rx) = Events::new(Arc::new(|| {}));
+        let mut t = Table::new(
+            Store::open(&path).unwrap(),
+            events,
+            Arc::new(Catalog::built_in()),
+        )
+        .unwrap();
+        assert_eq!(t.scene_list().library.presets[&key], preset);
+        for image in [preset.seed.look.image, style.look.image] {
+            assert!(t.image(image.unwrap()).unwrap().is_some());
+        }
+        let id = t.add_sheet_token(scene, sheet, Pt::new(500, 500)).unwrap();
+        let token = t.find_token(id).unwrap();
+        assert_eq!((token.look, token.size), (style.look, style.size));
+        t.delete_preset(key).unwrap();
+        assert!(t.scene_list().library.presets.is_empty());
+        t.delete_sheet(sheet).unwrap();
+        assert!(t.scene_list().library.sheets.is_empty());
     }
 
     #[test]

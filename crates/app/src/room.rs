@@ -1,4 +1,4 @@
-//! A mesa: barra em cima, arquivos à esquerda, abas no centro e chat à direita.
+//! A mesa: barra em cima, ferramentas nas laterais e abas no centro.
 
 use std::{
     collections::HashSet,
@@ -25,7 +25,7 @@ use moonlight_core::{
 use crate::{
     board::{self, Ask as BoardAsk, Board},
     chat::{Chat, ChatAction, Viewer},
-    combat::{self, Extras},
+    combat::Extras,
     design::{COLUMN, DIALOG, Tokens, line, radius, space},
     desk::DeskView,
     dock::{Dock, Node, Pane, Side, Tab},
@@ -48,6 +48,7 @@ use crate::{
 macro_rules! board_context {
     ($room:expr) => {
         board::Context {
+            combat_visible: $room.left_open && $room.left_tab == Tab::Combat,
             host: match &$room.session {
                 Session::Host(host) => Some(host),
                 Session::Player { .. } => None,
@@ -107,6 +108,7 @@ pub struct Room {
     chat: Chat,
     board: Board,
     extras: Extras,
+    tokens: crate::tokens::Shelf,
     desk: DeskView,
     sound: SoundView,
     docs: Documents,
@@ -128,7 +130,9 @@ pub struct Room {
     copied: Option<Instant>,
     removing: Option<(PlayerId, String)>,
     left_open: bool,
-    chat_open: bool,
+    left_tab: Tab,
+    right_open: bool,
+    right_tab: Tab,
     was_narrow: bool,
     /// Chegou mensagem com a conversa recolhida.
     unread: bool,
@@ -188,6 +192,7 @@ impl Room {
             chat: Chat::default(),
             board: Board::default(),
             extras: Extras::default(),
+            tokens: crate::tokens::Shelf::default(),
             desk: DeskView::default(),
             sound: SoundView::default(),
             docs: Documents::default(),
@@ -205,7 +210,9 @@ impl Room {
             copied: None,
             removing: None,
             left_open: true,
-            chat_open: true,
+            left_tab: Tab::Files,
+            right_open: true,
+            right_tab: Tab::Chat,
             was_narrow: false,
             unread: false,
         }
@@ -220,9 +227,6 @@ impl Room {
             Session::Player { .. } => None,
         };
         self.board.poll(ctx, host);
-        let dock = &self.dock;
-        self.extras
-            .keep(|tab| dock.panes().iter().any(|p| p.tabs.contains(&tab)));
         for id in self.board.images.take_wanted() {
             match &self.session {
                 Session::Host(host) => {
@@ -293,7 +297,7 @@ impl Room {
                 entries,
             } => self.chat.history(reset, start, entries),
             Event::Entry(entry) => {
-                self.unread |= !self.chat_open;
+                self.unread |= !self.right_open || self.right_tab != Tab::Chat;
                 self.chat.push(entry);
             }
             Event::People(people) => self.people = people,
@@ -318,7 +322,6 @@ impl Room {
                 self.dock.keep(|tab| match tab {
                     Tab::Doc(id) => shelf.docs.contains(&id),
                     Tab::Sheet(id) => shelf.sheets.contains(&id),
-                    Tab::Monster(_) | Tab::Spell(_) => combat::entry_name(tab).is_some(),
                     _ => true,
                 });
                 if let Session::Player { host, .. } = &self.session {
@@ -544,27 +547,52 @@ impl Room {
             self.was_narrow = narrow;
             self.left_open = !narrow;
         }
-        let side = Frame::new().fill(t.surface).inner_margin(t.pad);
+        let side = Frame::new()
+            .fill(t.surface)
+            .inner_margin(vec2(space::S, t.pad));
         let bar = Margin::symmetric(t.pad as i8, t.gap as i8);
         let leave = Panel::top("room-bar")
             .show_separator_line(false)
             .frame(Frame::new().fill(t.surface).inner_margin(bar))
             .show(ui, |ui| self.top_bar(ui, t, narrow))
             .inner;
-        let (mut left, mut right) = (self.left_open, self.chat_open);
+        let was_left_open = self.left_open;
+        let mut left = was_left_open;
         Panel::left("files")
             .frame(side)
             .default_size(220.0)
             .size_range(170.0..=340.0)
-            .show_collapsible(ui, &mut left, |ui| self.left_panel(ui, t, library));
+            .show_collapsible(ui, &mut left, |ui| {
+                self.sidebar(ui, t, library, Side::Left);
+            });
+        // Um sussurro pode ter trocado a barra aberta durante o desenho.
+        if left != was_left_open {
+            self.left_open = left;
+            if narrow && left {
+                self.right_open = false;
+            }
+        }
+        let mut right = self.right_open;
         let widest = (ui.available_width() - 200.0).clamp(280.0, 560.0);
         Panel::right("chat")
             .frame(side)
             .default_size(if narrow { 300.0 } else { 360.0 })
             .size_range(280.0..=widest)
-            .show_collapsible(ui, &mut right, |ui| self.chat_panel(ui, t));
-        (self.left_open, self.chat_open) = (left, right);
-        self.unread &= !right;
+            .show_collapsible(ui, &mut right, |ui| {
+                self.sidebar(ui, t, library, Side::Right);
+            });
+        if narrow && right && !self.right_open {
+            self.left_open = false;
+        }
+        self.right_open = right;
+        self.unread &= !right || self.right_tab != Tab::Chat;
+        // A ficha pode estar aberta no centro quando o mestre arrasta o nome dela.
+        if self.board.scene.is_some()
+            && egui::DragAndDrop::has_payload_of_type::<board::Dragged>(ui.ctx())
+            && !self.dock.shows(Tab::Scene)
+        {
+            self.dock.open(Tab::Scene);
+        }
         CentralPanel::no_frame()
             .frame(Frame::new().fill(t.bg))
             .show(ui, |ui| {
@@ -573,6 +601,11 @@ impl Room {
             });
         self.ask_remove(ui, t);
         self.ask_new(ui, t);
+        if self.is_gm() {
+            let cx = board_context!(self);
+            let asks = self.tokens.dialogs(ui, t, &mut self.board, &cx);
+            self.board_asks(asks);
+        }
         leave
     }
 
@@ -581,15 +614,19 @@ impl Room {
         let line = ui.text_style_height(&TextStyle::Body) + ui.text_style_height(&TextStyle::Small);
         let size = vec2(ui.available_width(), line.max(ui.spacing().interact_size.y));
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-            let chat =
-                Btn::icon_only(Icon::PanelRight, "Conversa e dados").selected(self.chat_open);
-            let chat = chat.show(ui, t);
-            if self.unread {
-                let dot = chat.rect.right_top() + vec2(-space::XS, space::XS);
+            let right = Btn::icon_only(Icon::PanelRight, "Barra lateral direita")
+                .selected(self.right_open)
+                .show(ui, t);
+            if self.unread && !self.right_open {
+                let dot = right.rect.right_top() + vec2(-space::XS, space::XS);
                 ui.painter().circle_filled(dot, space::XS, t.error);
             }
-            if chat.clicked() {
-                self.chat_open = !self.chat_open;
+            if right.clicked() {
+                if self.right_open {
+                    self.right_open = false;
+                } else {
+                    self.open(self.right_tab);
+                }
             }
             if Btn::icon_only(Icon::Sliders, "Configurações")
                 .show(ui, t)
@@ -616,9 +653,13 @@ impl Room {
                 leave = Btn::icon_only(Icon::Back, "Sair da sala")
                     .show(ui, t)
                     .clicked();
-                let files = Btn::icon_only(Icon::PanelLeft, "Pessoas, documentos e fichas");
+                let files = Btn::icon_only(Icon::PanelLeft, "Barra lateral esquerda");
                 if files.selected(self.left_open).show(ui, t).clicked() {
-                    self.left_open = !self.left_open;
+                    if self.left_open {
+                        self.left_open = false;
+                    } else {
+                        self.open(self.left_tab);
+                    }
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -718,7 +759,128 @@ impl Room {
         });
     }
 
-    fn left_panel(&mut self, ui: &mut Ui, t: &Tokens, library: &Library) {
+    fn open(&mut self, tab: Tab) {
+        match tab.sidebar() {
+            Some(Side::Left) => {
+                self.left_tab = tab;
+                self.left_open = true;
+                if self.was_narrow {
+                    self.right_open = false;
+                }
+            }
+            Some(Side::Right) => {
+                self.right_tab = tab;
+                self.right_open = true;
+                if self.was_narrow {
+                    self.left_open = false;
+                }
+            }
+            _ => self.dock.open(tab),
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, t: &Tokens, library: &Library, side: Side) {
+        let (current, tabs): (_, &[Tab]) = if side == Side::Left {
+            (self.left_tab, &[Tab::Files, Tab::Combat])
+        } else if self.is_gm() {
+            (
+                self.right_tab,
+                &[
+                    Tab::Chat,
+                    Tab::Encounters,
+                    Tab::Library,
+                    Tab::Tokens,
+                    Tab::Spells,
+                ],
+            )
+        } else {
+            (self.right_tab, &[Tab::Chat, Tab::Spells])
+        };
+        let selected = match current {
+            Tab::Monster(_) => Tab::Library,
+            Tab::Spell(_) => Tab::Spells,
+            _ => current,
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let height = ui.spacing().interact_size.y.max(space::XXL);
+            let back = if current == selected {
+                0.0
+            } else {
+                ui.spacing().interact_size.y
+            };
+            let width = (ui.available_width() - back) / tabs.len() as f32;
+            for &tab in tabs {
+                let active = tab == selected;
+                let (rect, button) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+                let name = self.tab_title(tab);
+                button.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, active, &name));
+                let warm = ui.ctx().animate_bool_with_time(
+                    button.id,
+                    button.hovered(),
+                    ui.style().animation_time,
+                );
+                let base = if active { t.tint } else { t.surface };
+                let fill = base.lerp_to_gamma(t.hover, warm);
+                let area = rect.shrink2(vec2(line::STRONG, 0.0));
+                ui.painter().rect_filled(area, radius::M, fill);
+                if active {
+                    let mark = Rect::from_center_size(
+                        area.center_bottom() - vec2(0.0, line::THIN),
+                        vec2(area.width() * 0.5, line::STRONG),
+                    );
+                    ui.painter().rect_filled(mark, line::THIN, t.accent_text);
+                }
+                let size = (height * 0.64).round();
+                let icon = Rect::from_center_size(rect.center(), Vec2::splat(size));
+                let ink = if active {
+                    t.accent_text
+                } else {
+                    t.muted.lerp_to_gamma(t.text, warm)
+                };
+                icons::paint(ui.painter(), icon, tab_icon(tab), ink);
+                focus_ring(ui, t, area, &button);
+                if tab == Tab::Chat && self.unread {
+                    ui.painter()
+                        .circle_filled(icon.right_top(), space::XS, t.error);
+                }
+                if button.on_hover_text(name).clicked() {
+                    self.open(tab);
+                }
+            }
+            if selected != current
+                && Btn::icon_only(Icon::Back, "Voltar à lista")
+                    .show(ui, t)
+                    .clicked()
+            {
+                self.open(selected);
+            }
+        });
+        ui.separator();
+        let tab = if side == Side::Left {
+            self.left_tab
+        } else {
+            self.right_tab
+        };
+        ui.push_id(tab, |ui| match tab {
+            Tab::Files => self.files_panel(ui, t, library),
+            Tab::Chat => self.chat_panel(ui, t),
+            _ => {
+                let cx = board_context!(self);
+                let (extras, board) = (&mut self.extras, &mut self.board);
+                let asks = match tab {
+                    Tab::Combat => extras.combat(ui, t, board, &cx),
+                    Tab::Encounters if cx.host.is_some() => extras.encounters(ui, t, board, &cx),
+                    Tab::Tokens if cx.host.is_some() => self.tokens.show(ui, t, board),
+                    Tab::Library | Tab::Spells => extras.library(ui, t, &cx, tab == Tab::Spells),
+                    _ => extras.entry(ui, t, tab, &cx),
+                };
+                self.board_asks(asks);
+            }
+        });
+    }
+
+    fn files_panel(&mut self, ui: &mut Ui, t: &Tokens, library: &Library) {
         let cx = files::Context {
             gm: self.is_gm(),
             you: self.you,
@@ -729,10 +891,10 @@ impl Room {
             library,
             connected: self.connected(),
         };
-        match self.files.show(ui, t, &cx) {
+        match self.files.show(ui, t, &cx, &mut self.board) {
             Some(Click::Open(tab)) => self.dock.open(tab),
             Some(Click::Whisper(who)) => {
-                self.chat_open = true;
+                self.open(Tab::Chat);
                 self.chat.whisper_to(who);
             }
             Some(Click::NewDoc) => self.new_doc = Some(NewDoc::default()),
@@ -848,7 +1010,16 @@ impl Room {
                     let rolled = matches!(action, Action::RollSheet { .. });
                     self.act(action);
                     // O resultado sai na conversa.
-                    self.chat_open |= rolled;
+                    if rolled {
+                        self.open(Tab::Chat);
+                    }
+                }
+                Request::Token(id) => {
+                    if let Session::Host(host) = &self.session
+                        && let Some(style) = host.table(|table| table.sheet_token_style(id))
+                    {
+                        self.tokens.edit_sheet(id, style);
+                    }
                 }
                 Request::Assign(id, owner) => {
                     self.gm_act(|h| h.table(|t| t.assign_sheet(id, owner)))
@@ -1085,27 +1256,27 @@ impl Room {
         self.unseen.remove(&tab);
         match tab {
             Tab::Scene => self.scene_tab(ui, t),
-            Tab::Combat | Tab::Encounters | Tab::Library | Tab::Monster(_) | Tab::Spell(_) => {
-                let cx = board_context!(self);
-                let (extras, board) = (&mut self.extras, &mut self.board);
-                let asks = match tab {
-                    Tab::Combat => extras.combat(ui, t, board, &cx),
-                    Tab::Encounters if cx.host.is_some() => extras.encounters(ui, t, board, &cx),
-                    Tab::Library => extras.library(ui, t, board, &cx),
-                    _ => extras.entry(ui, t, tab, board, &cx),
-                };
-                self.board_asks(asks);
-            }
+            Tab::Files
+            | Tab::Chat
+            | Tab::Combat
+            | Tab::Encounters
+            | Tab::Library
+            | Tab::Tokens
+            | Tab::Spells
+            | Tab::Monster(_)
+            | Tab::Spell(_) => self.open(tab),
             Tab::Desk => {
                 let cx = board_context!(self);
                 let asks = self.desk.show(ui, t, &cx);
                 // O resultado sai na conversa.
-                self.chat_open |= asks.iter().any(|a| {
+                if asks.iter().any(|a| {
                     matches!(
                         a,
                         BoardAsk::Act(Action::RollTable { .. } | Action::RunMacro(_))
                     )
-                });
+                }) {
+                    self.open(Tab::Chat);
+                }
                 self.board_asks(asks);
             }
             Tab::Sound => {
@@ -1214,8 +1385,8 @@ impl Room {
         for ask in asks {
             match ask {
                 BoardAsk::Act(action) => self.act(action),
-                BoardAsk::Open(tab) => self.dock.open(tab),
-                BoardAsk::Beside(tab) => self.dock.open_beside(tab),
+                BoardAsk::Customize(seed) => self.tokens.customize(seed),
+                BoardAsk::Open(tab) => self.open(tab),
                 BoardAsk::Notice(text) => self.notice(text),
                 BoardAsk::Good(text) => self.good_notice(text),
             }
@@ -1226,11 +1397,13 @@ impl Room {
         match tab {
             Tab::Scene => "Cena principal".into(),
             Tab::Party => "Painel do mestre".into(),
+            Tab::Files => "Pessoas, documentos e fichas".into(),
+            Tab::Chat => "Conversa e dados".into(),
             Tab::Combat => "Combate".into(),
             Tab::Encounters => "Encontros".into(),
-            Tab::Library if self.is_gm() => "Monstros e magias".into(),
-            Tab::Library => "Magias".into(),
-            Tab::Monster(_) | Tab::Spell(_) => combat::entry_name(tab).unwrap_or("Vazio").into(),
+            Tab::Library | Tab::Monster(_) => "Monstros".into(),
+            Tab::Tokens => "Tokens personalizados".into(),
+            Tab::Spells | Tab::Spell(_) => "Magias".into(),
             Tab::Desk => "Sorteios".into(),
             Tab::Sound => "Som".into(),
             Tab::Models => "Modelos de ficha".into(),
@@ -1370,20 +1543,14 @@ impl Room {
             ui.close();
         }
         for tab in [
-            Tab::Combat,
-            Tab::Encounters,
             Tab::Desk,
             Tab::Sound,
-            Tab::Library,
             Tab::Party,
             Tab::Models,
             Tab::Players,
             Tab::Settings,
         ] {
-            let open_to_all = matches!(
-                tab,
-                Tab::Combat | Tab::Library | Tab::Settings | Tab::Desk | Tab::Sound
-            );
+            let open_to_all = matches!(tab, Tab::Settings | Tab::Desk | Tab::Sound);
             if !open_to_all && !self.is_gm() {
                 continue;
             }
@@ -1475,15 +1642,7 @@ impl Room {
 
     fn scene_tab(&mut self, ui: &mut Ui, t: &Tokens) {
         if self.is_gm() || self.board.scene.is_some() {
-            let cx = board::Context {
-                host: match &self.session {
-                    Session::Host(host) => Some(host),
-                    Session::Player { .. } => None,
-                },
-                people: &self.people,
-                sheets: &self.sheets,
-                connected: self.is_gm() || self.status == Status::Connected,
-            };
+            let cx = board_context!(self);
             let asks = self.board.show(ui, t, &cx);
             self.board_asks(asks);
         }
@@ -1658,9 +1817,13 @@ fn tab_icon(tab: Tab) -> Icon {
     match tab {
         Tab::Scene => Icon::Map,
         Tab::Party => Icon::Shield,
+        Tab::Files => Icon::Book,
+        Tab::Chat => Icon::Whisper,
         Tab::Combat => Icon::Swords,
         Tab::Encounters => Icon::Group,
-        Tab::Library | Tab::Monster(_) | Tab::Spell(_) => Icon::Book,
+        Tab::Library | Tab::Monster(_) => Icon::Monster,
+        Tab::Tokens => Icon::Pawn,
+        Tab::Spells | Tab::Spell(_) => Icon::Magic,
         Tab::Desk => Icon::Cards,
         Tab::Sound => Icon::Music,
         Tab::Models => Icon::Table,
@@ -1847,6 +2010,8 @@ mod tests {
 
     struct Screen {
         labels: Vec<(String, Pos2)>,
+        pictures: Vec<Rect>,
+        size: Vec2,
         room: Room,
         ctx: egui::Context,
         settings: Settings,
@@ -1868,18 +2033,26 @@ mod tests {
         /// Desenha um quadro da sala com estes eventos.
         fn frame(&mut self, events: Vec<Input>) {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 780.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 events,
                 ..Default::default()
             };
             let ctx = self.ctx.clone();
             self.room.poll(&ctx, &mut self.library);
-            let t = self.settings.light.tokens();
+            let t = Tokens::current(&ctx, &self.settings);
             let mut out = ctx.run_ui(input, |ui| {
                 let (settings, library) = (&mut self.settings, &self.library);
                 self.room.show(ui, &t, settings, library, &mut self.models);
             });
             out.textures_delta.clear();
+            self.pictures = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect.rect),
+                    _ => None,
+                })
+                .collect();
             self.labels = out
                 .shapes
                 .iter()
@@ -1971,6 +2144,8 @@ mod tests {
         crate::design::apply(&ctx, &settings);
         Screen {
             labels: vec![],
+            pictures: vec![],
+            size: vec2(1280.0, 780.0),
             room: Room::host(session, events, &settings),
             ctx,
             settings,
@@ -2295,18 +2470,249 @@ mod tests {
         assert_eq!(screen.room.board.spot.token, Some(ids[0]));
         screen.key(egui::Key::Escape, Modifiers::NONE);
 
-        // Todas as abas novas desenham.
+        // As ferramentas deixam o mapa no mesmo lugar.
+        let before = spot(&screen, end);
         for tab in [
             Tab::Combat,
             Tab::Encounters,
             Tab::Library,
             Tab::Monster(3),
+            Tab::Spells,
             Tab::Spell(3),
+            Tab::Chat,
+            Tab::Files,
         ] {
-            screen.room.dock.open(tab);
+            screen.room.board_asks(vec![BoardAsk::Open(tab)]);
             screen.frame(Vec::new());
+            screen.frame(Vec::new());
+            assert_eq!(screen.panes(), [vec![Tab::Scene]]);
+            assert_eq!(spot(&screen, end), before, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn combat_and_chat_share_the_screen_without_splitting_the_scene() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let scene = screen.room.gm(|t| t.new_scene("Ponte"));
+        let seed = srd()
+            .monsters
+            .iter()
+            .find(|m| m.name == "Goblin Warrior")
+            .unwrap()
+            .seed(7);
+        let at = Pt::new(1435, 1085);
+        let ids = screen.room.gm(|t| t.add_tokens(scene, &[seed], at, false));
+        screen.room.gm(|t| t.join_combat(scene, &ids));
+        screen.room.gm(|t| t.roll_initiative(true, true));
+        for _ in 0..4 {
             screen.frame(Vec::new());
         }
+        let before = screen.room.board.on_screen(at);
+        screen.click(pos2(157.0, 80.0));
+        assert_eq!(screen.room.left_tab, Tab::Combat);
+        assert_eq!(screen.room.right_tab, Tab::Chat);
+        assert_eq!(screen.room.board.on_screen(at), before);
+        screen.click(pos2(70.0, 163.0));
+        assert_eq!(screen.room.board.combat.as_ref().unwrap().round, 1);
+        let first = screen.room.board.combat.as_ref().unwrap().turn;
+        screen.click(pos2(70.0, 210.0));
+        assert_ne!(screen.room.board.combat.as_ref().unwrap().turn, first);
+        screen.click(pos2(32.0, 210.0));
+        assert_eq!(screen.room.board.combat.as_ref().unwrap().turn, first);
+        screen.click(pos2(1100.0, 80.0));
+        assert_eq!(screen.room.right_tab, Tab::Library);
+        screen.room.act(Action::Say {
+            text: "Cheguei".into(),
+            to: None,
+        });
+        screen.frame(Vec::new());
+        assert!(screen.room.unread);
+        screen.click(pos2(950.0, 80.0));
+        assert_eq!(screen.room.right_tab, Tab::Chat);
+        assert!(!screen.room.unread);
+        screen.click(pos2(32.0, 80.0));
+        assert_eq!(screen.room.left_tab, Tab::Files);
+        assert_eq!(screen.panes(), [vec![Tab::Scene]]);
+        assert_eq!(screen.room.board.on_screen(at), before);
+    }
+
+    #[test]
+    fn narrow_window_switches_sides_and_keeps_the_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        screen.size = vec2(840.0, 680.0);
+        screen.settings.reduce_motion = true;
+        crate::design::apply(&screen.ctx, &screen.settings);
+        screen.room.gm(|t| t.new_scene("Ponte"));
+        screen.frame(Vec::new());
+        assert!(!screen.room.left_open && screen.room.right_open);
+        for tab in [Tab::Combat, Tab::Encounters, Tab::Combat, Tab::Chat] {
+            screen.room.board_asks(vec![BoardAsk::Open(tab)]);
+            screen.frame(Vec::new());
+            assert_eq!(screen.room.left_open, tab == Tab::Combat);
+            assert_eq!(screen.room.right_open, tab != Tab::Combat);
+            assert_eq!(screen.panes(), [vec![Tab::Scene]]);
+        }
+    }
+
+    #[test]
+    fn dragging_sheet_and_custom_tokens_keeps_links_and_portraits() {
+        use moonlight_core::scene::{PresetKind, TokenPreset, TokenStyle};
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        screen.room.gm(|t| t.new_scene("Estrada"));
+        let template = Catalog::built_in()
+            .latest(moonlight_core::sheet::catalog::FIRST_SYSTEM)
+            .unwrap()
+            .reference();
+        screen.room.act(Action::NewSheet {
+            template,
+            name: "Lia".into(),
+            owner: None,
+        });
+        screen.frame(vec![]);
+        let sheet = *screen.room.sheets.all.keys().next().unwrap();
+        let mut seed = srd()
+            .monsters
+            .iter()
+            .find(|m| m.name == "Goblin Warrior")
+            .unwrap()
+            .seed(1);
+        seed.name = "Vigia".into();
+        seed.monster = None;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(32, 32, image::Rgb([42, 80, 116]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = screen.room.gm(|t| t.add_portrait(png.get_ref()));
+        seed.look.image = Some(image);
+        let style = TokenStyle {
+            look: seed.look,
+            size: seed.size,
+        };
+        screen.room.gm(|t| t.set_sheet_token(sheet, style));
+        screen.room.gm(|t| {
+            t.save_preset(
+                None,
+                TokenPreset {
+                    kind: PresetKind::Npc,
+                    seed,
+                },
+            )
+        });
+        for _ in 0..4 {
+            screen.frame(vec![]);
+        }
+        screen.click(pos2(1168.0, 80.0));
+        assert_eq!(screen.room.right_tab, Tab::Tokens);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while screen.pictures.len() < 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+            screen.frame(vec![]);
+        }
+        assert!(
+            screen.pictures.iter().any(|r| r.center().x < 220.0),
+            "retrato da ficha"
+        );
+        assert!(
+            screen.pictures.iter().any(|r| r.center().x > 920.0),
+            "miniatura do NPC"
+        );
+        screen.click(screen.label("Vigia"));
+        screen.frame(vec![]);
+        screen.click(screen.label("Salvar"));
+        let at = Pt::new(840, 1085);
+        let to = screen.room.board.on_screen(at).unwrap();
+        screen.drag(screen.label("Lia"), to);
+        assert_eq!(screen.room.board.tokens.len(), 1);
+        let hero = screen.room.board.tokens.values().next().unwrap();
+        assert_eq!(hero.sheet, Some(sheet));
+        assert_eq!(hero.look.image, Some(image));
+        assert!(hero.at.distance(at) < 100.0);
+        assert!(!hero.hidden);
+        screen.drag(screen.label("Lia"), to);
+        assert_eq!(screen.room.board.tokens.len(), 1);
+        let at = Pt::new(1900, 1085);
+        let to = screen.room.board.on_screen(at).unwrap();
+        screen.drag(screen.label("Vigia"), to);
+        let npc = screen
+            .room
+            .board
+            .tokens
+            .values()
+            .find(|t| t.sheet.is_none())
+            .unwrap();
+        assert!(npc.hidden);
+        assert_eq!(npc.look.image, Some(image));
+        assert!(npc.at.distance(at) < 100.0);
+        screen.drag(screen.label("Vigia"), to);
+        assert_eq!(screen.room.board.tokens.len(), 3);
+        assert_eq!(screen.panes(), [vec![Tab::Scene]]);
+        screen.click(screen.label("Lia"));
+        assert!(screen.room.dock.shows(Tab::Sheet(sheet)));
+        screen.room.requests(vec![Request::Token(sheet)]);
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        screen.click(screen.label("Tirar"));
+        screen.click(screen.label("Salvar"));
+        let hero = screen
+            .room
+            .board
+            .tokens
+            .values()
+            .find(|t| t.sheet == Some(sheet))
+            .unwrap();
+        assert_eq!(hero.look.image, None);
+        assert!(
+            screen
+                .room
+                .board
+                .tokens
+                .values()
+                .filter(|t| t.sheet.is_none())
+                .all(|t| t.look.image == Some(image))
+        );
+        screen.drag(screen.label("Vigia"), to);
+        assert!(screen.room.dock.shows(Tab::Scene));
+        assert_eq!(screen.room.board.tokens.len(), 4);
+    }
+
+    #[test]
+    fn customizing_a_monster_saves_a_separate_draggable_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        screen.room.gm(|t| t.new_scene("Costa"));
+        screen.room.open(Tab::Library);
+        for _ in 0..4 {
+            screen.frame(Vec::new());
+        }
+        let name = srd().monsters.first().unwrap().name.as_str();
+        let row = screen.label(name);
+        screen.click(pos2(1254.0, row.y));
+        screen.frame(vec![]);
+        screen.click(screen.label("Salvar"));
+        screen.frame(vec![]);
+        assert_eq!(screen.room.right_tab, Tab::Tokens);
+        let saved = screen
+            .room
+            .board
+            .list
+            .library
+            .presets
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(saved.kind, moonlight_core::scene::PresetKind::Monster);
+        assert_eq!(saved.seed.name, name);
+        assert!(screen.room.board.tokens.is_empty());
+        screen.drag(screen.label(name), pos2(540.0, 400.0));
+        assert_eq!(screen.room.board.tokens.len(), 1);
     }
 
     #[test]
@@ -2315,19 +2721,15 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut screen = screen(dir.path(), &rt);
         screen.room.gm(|t| t.new_scene("Ponte"));
-        screen.room.dock.open(Tab::Library);
+        screen.room.open(Tab::Combat);
+        screen.room.open(Tab::Library);
         for _ in 0..4 {
             screen.frame(Vec::new());
         }
-        // Biblioteca na direita, mapa na esquerda.
-        screen.drag(pos2(520.0, 73.0), pos2(890.0, 400.0));
-        assert_eq!(screen.panes(), [vec![Tab::Scene], vec![Tab::Library]]);
-        for _ in 0..3 {
-            screen.frame(Vec::new());
-        }
+        assert_eq!(screen.panes(), [vec![Tab::Scene]]);
         let middle = screen.room.board.middle();
         let to = screen.room.board.on_screen(middle).unwrap();
-        screen.drag(pos2(690.0, 400.0), to);
+        screen.drag(pos2(1010.0, 400.0), to);
         screen.frame(Vec::new());
         let token = screen.room.board.tokens.values().next().unwrap();
         assert!(token.hidden, "monstro novo entra oculto");

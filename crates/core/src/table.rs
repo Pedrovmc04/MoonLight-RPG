@@ -912,7 +912,11 @@ impl Table {
     }
 
     pub fn delete_sheet(&mut self, id: SheetId) -> Result<(), GmError> {
-        self.store.delete_sheet(id)?;
+        let mut library = (*self.boards.library).clone();
+        library.sheets.remove(&id);
+        self.store.delete_sheet(id, &library)?;
+        self.boards.library = Arc::new(library);
+        self.announce_scenes();
         let room = self.sheets.remove(&id).ok_or(GmError::UnknownSheet)?;
         self.proposals.retain(|p| p.sheet != id);
         self.events.send(Event::SheetGone(id));

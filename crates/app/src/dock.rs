@@ -1,4 +1,4 @@
-//! Abas do centro: em que divisão está cada uma. Só a lógica; o desenho fica em `room.rs`.
+//! Destinos da mesa e divisões do centro. O desenho fica em `room.rs`.
 
 use moonlight_core::{docs::DocId, sheet::SheetId};
 use serde::{Deserialize, Serialize};
@@ -18,9 +18,13 @@ pub enum Tab {
     Image(u32),
     Pdf(u32),
     Sheet(SheetId),
+    Files,
+    Chat,
     Combat,
     Encounters,
     Library,
+    Tokens,
+    Spells,
     /// Posição na biblioteca que vem com o programa.
     Monster(u16),
     Spell(u16),
@@ -29,6 +33,22 @@ pub enum Tab {
     Sound,
     /// Modelos de ficha.
     Models,
+}
+
+impl Tab {
+    pub fn sidebar(self) -> Option<Side> {
+        match self {
+            Self::Files | Self::Combat => Some(Side::Left),
+            Self::Chat
+            | Self::Encounters
+            | Self::Library
+            | Self::Tokens
+            | Self::Spells
+            | Self::Monster(_)
+            | Self::Spell(_) => Some(Side::Right),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +217,9 @@ impl Dock {
 
     /// Vai para a aba. Se já está aberta em algum lugar, não abre outra.
     pub fn open(&mut self, tab: Tab) {
+        if tab.sidebar().is_some() {
+            return;
+        }
         if !self.contains(tab) {
             let at = self.add(tab);
             self.focused = at;
@@ -213,7 +236,7 @@ impl Dock {
 
     /// Abre atrás das outras, sem tirar ninguém do que está fazendo.
     pub fn open_behind(&mut self, tab: Tab) {
-        if !self.contains(tab) {
+        if tab.sidebar().is_none() && !self.contains(tab) {
             self.add(tab);
         }
     }
@@ -266,7 +289,7 @@ impl Dock {
 
     /// Leva a aba para antes da posição `at` de outra divisão, ou da mesma.
     pub fn move_to(&mut self, tab: Tab, pane: u32, mut at: usize) {
-        if tab == Tab::Scene || self.pane_mut(pane).is_none() {
+        if tab == Tab::Scene || tab.sidebar().is_some() || self.pane_mut(pane).is_none() {
             return;
         }
         for p in self.panes_mut() {
@@ -284,32 +307,15 @@ impl Dock {
         self.tidy();
     }
 
-    /// Abre ao lado da cena, para usar os dois juntos.
-    pub fn open_beside(&mut self, tab: Tab) {
-        if self.contains(tab) {
-            self.open(tab);
-            return;
-        }
-        let other = self
-            .panes()
-            .iter()
-            .find(|p| !p.tabs.contains(&Tab::Scene))
-            .map(|p| p.id);
-        match other {
-            Some(pane) => {
-                self.focused = pane;
-                self.open(tab);
-            }
-            None => self.split(tab, self.panes()[0].id, Side::Right),
-        }
-    }
-
     pub fn can_split(&self, tab: Tab, target: u32) -> bool {
         let panes = self.panes();
         // Dividir uma divisão com a única aba dela não muda nada.
         let alone = panes.iter().any(|p| p.id == target && p.tabs == [tab]);
         let frees = panes.iter().any(|p| p.tabs == [tab]);
-        tab != Tab::Scene && !alone && panes.len() < MAX_PANES + usize::from(frees)
+        tab != Tab::Scene
+            && tab.sidebar().is_none()
+            && !alone
+            && panes.len() < MAX_PANES + usize::from(frees)
     }
 
     /// Divide `target` e põe a aba na metade nova.
@@ -353,8 +359,8 @@ impl Dock {
         if !seen.contains(&Tab::Scene) {
             self.panes_mut()[0].tabs.insert(0, Tab::Scene);
         }
-        // Identificadores de visualizadores só valem durante a sessão.
-        self.keep(|tab| !matches!(tab, Tab::Image(_) | Tab::Pdf(_)));
+        // As abas locais só valem na sessão atual. As laterais ficam fora do centro.
+        self.keep(|tab| tab.sidebar().is_none() && !matches!(tab, Tab::Image(_) | Tab::Pdf(_)));
         self
     }
 
@@ -397,6 +403,21 @@ mod tests {
 
     fn tabs(dock: &Dock) -> Vec<Vec<Tab>> {
         dock.panes().iter().map(|p| p.tabs.clone()).collect()
+    }
+
+    #[test]
+    fn old_combat_split_disappears_without_closing_other_tabs() {
+        let mut dock = Dock::default();
+        dock.open(A);
+        dock.split(B, 0, Side::Right);
+        let right = dock.focused;
+        dock.pane_mut(right).unwrap().tabs = vec![Tab::Combat, Tab::Library];
+        let mut dock = dock.sane();
+        assert_eq!(tabs(&dock), [vec![Tab::Scene, A]]);
+        assert!(dock.shows(A));
+        dock.open(Tab::Combat);
+        dock.split(Tab::Encounters, 0, Side::Right);
+        assert_eq!(tabs(&dock), [vec![Tab::Scene, A]]);
     }
 
     #[test]

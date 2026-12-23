@@ -55,7 +55,7 @@ macro_rules! ids {
     )*};
 }
 pub(crate) use ids;
-ids!(SceneId, TokenId, MarkId, EncounterId);
+ids!(SceneId, TokenId, MarkId, EncounterId, PresetId);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum SceneError {
@@ -500,6 +500,31 @@ impl Token {
             && self.sight.fits()
             && self.glow.is_none_or(|g| g.fits())
     }
+}
+
+/// Modelos do mestre guardados na sala. Só o token colocado em cena vai à rede.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenLibrary {
+    pub presets: std::collections::BTreeMap<PresetId, TokenPreset>,
+    pub sheets: std::collections::BTreeMap<SheetId, TokenStyle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresetKind {
+    Npc,
+    Monster,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenPreset {
+    pub kind: PresetKind,
+    pub seed: Seed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenStyle {
+    pub size: Size,
+    pub look: Look,
 }
 
 /// Um tipo de token pronto para entrar em cena, com a quantidade.
