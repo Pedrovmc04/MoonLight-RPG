@@ -443,7 +443,7 @@ impl Solid {
         time: f32,
         fade: f32,
     ) {
-        let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let side = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
         let settle = time.min(1.0);
         let travel = 1.0 - (1.0 - settle).powf(2.6);
         let start = Pos2::new(
