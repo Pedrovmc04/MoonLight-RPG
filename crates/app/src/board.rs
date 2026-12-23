@@ -354,7 +354,7 @@ impl Board {
 
     fn token_under(&self, at: Pos2) -> Option<TokenId> {
         let side = self.scene.as_ref()?.grid.side() as f32;
-        // Os menores ficam por cima, como no desenho.
+        // O último token desenhado é o primeiro candidato.
         let hit = self.in_order().into_iter().rev().find(|t| {
             let reach = t.size.cells() * side / 2.0;
             point(t.at).distance(at) <= reach
@@ -364,7 +364,12 @@ impl Board {
 
     fn in_order(&self) -> Vec<&TokenView> {
         let mut all: Vec<_> = self.tokens.values().collect();
-        all.sort_by(|a, b| b.size.cells().total_cmp(&a.size.cells()));
+        // O jogador precisa alcançar os próprios tokens mesmo quando ficam sobrepostos.
+        all.sort_by(|a, b| {
+            a.mine
+                .cmp(&b.mine)
+                .then_with(|| b.size.cells().total_cmp(&a.size.cells()))
+        });
         all
     }
 
@@ -1309,4 +1314,94 @@ fn to_segment(at: Pos2, a: Pos2, b: Pos2) -> f32 {
     let way = b - a;
     let part = (at - a).dot(way) / way.length_sq().max(1e-6);
     at.distance(a + way * part.clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use moonlight_core::scene::{LifeView, Size};
+
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn a_player_can_drag_their_token_out_from_under_a_monster() {
+        let at = Pt::new(245, 245);
+        let end = Pt::new(385, 245);
+        let hero = TokenView {
+            id: TokenId(1),
+            name: Some("Lia".into()),
+            at,
+            size: Size::Medium,
+            look: Default::default(),
+            life: LifeView::Unknown,
+            conditions: Vec::new(),
+            mine: true,
+            sheet: None,
+            player: true,
+            hidden: false,
+        };
+        let monster = TokenView {
+            id: TokenId(2),
+            name: Some("Monstro".into()),
+            mine: false,
+            player: false,
+            ..hero.clone()
+        };
+        let mut board = Board {
+            scene: Some(SceneView {
+                id: SceneId(1),
+                map: None,
+                width: 700,
+                height: 490,
+                grid: Grid::default(),
+                scale: Default::default(),
+                fog: None,
+                light: None,
+            }),
+            tokens: BTreeMap::from([(hero.id, hero), (monster.id, monster)]),
+            ..Default::default()
+        };
+        let egui = Egui::default();
+        let settings = Settings::default();
+        crate::fonts::install(&egui);
+        crate::design::apply(&egui, &settings);
+        let style = Tokens::current(&egui, &settings);
+        let cx = Context {
+            combat_visible: false,
+            host: None,
+            people: &[],
+            sheets: &Sheets::default(),
+            connected: true,
+        };
+        let mut out = Vec::new();
+        let frame = |board: &mut Board, out: &mut Vec<Ask>, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut frame = egui.run_ui(input, |ui| board.show_map(ui, &style, &cx, out));
+            frame.textures_delta.clear();
+        };
+        frame(&mut board, &mut out, vec![]);
+        let from = board.on_screen(at).unwrap();
+        let to = board.on_screen(end).unwrap();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut board,
+            &mut out,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+        );
+        frame(&mut board, &mut out, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut board, &mut out, vec![button(to, false)]);
+        assert!(matches!(
+            out.as_slice(),
+            [Ask::Act(Action::MoveToken { token: TokenId(1), to })] if *to == end
+        ));
+    }
 }
