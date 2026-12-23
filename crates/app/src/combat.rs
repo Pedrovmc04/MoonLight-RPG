@@ -466,6 +466,7 @@ impl Extras {
                     armor: Some(10),
                     initiative: 0,
                     monster: None,
+                    kind: Some(moonlight_core::scene::PresetKind::Monster),
                 });
             }
             let open = Btn::icon_only(Icon::Monster, "Monstros");

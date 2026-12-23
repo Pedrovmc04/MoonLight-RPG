@@ -26,6 +26,8 @@ pub enum Kind {
 pub struct Btn<'a> {
     label: &'a str,
     icon: Option<Icon>,
+    icon_color: Option<Color32>,
+    trailing: Option<Icon>,
     kind: Kind,
     enabled: bool,
     selected: bool,
@@ -37,6 +39,8 @@ impl<'a> Btn<'a> {
         Self {
             label,
             icon: None,
+            icon_color: None,
+            trailing: None,
             kind,
             enabled: true,
             selected: false,
@@ -55,6 +59,17 @@ impl<'a> Btn<'a> {
 
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn colored_icon(mut self, icon: Icon, color: Color32) -> Self {
+        self.icon = Some(icon);
+        self.icon_color = Some(color);
+        self
+    }
+
+    pub fn trailing(mut self, icon: Icon) -> Self {
+        self.trailing = Some(icon);
         self
     }
 
@@ -89,7 +104,8 @@ impl<'a> Btn<'a> {
         let size = match &galley {
             None => vec2(height, height),
             Some(g) => {
-                let icon = self.icon.map_or(0.0, |_| icon_size + space::S);
+                let icon = self.icon.map_or(0.0, |_| icon_size + space::S)
+                    + self.trailing.map_or(0.0, |_| icon_size + space::XS);
                 vec2(
                     g.size().x + icon + 2.0 * space::M,
                     height.max(g.size().y + space::XS),
@@ -124,12 +140,17 @@ impl<'a> Btn<'a> {
                     pos2(x + icon_size / 2.0, rect.center().y)
                 };
                 let area = Rect::from_center_size(center, vec2(icon_size, icon_size));
-                icons::paint(ui.painter(), area, icon, ink);
+                icons::paint(ui.painter(), area, icon, self.icon_color.unwrap_or(ink));
                 x += icon_size + space::S;
             }
             if let Some(galley) = galley {
                 let y = rect.center().y - galley.size().y / 2.0;
                 ui.painter().galley(pos2(x, y), galley, ink);
+                if let Some(icon) = self.trailing {
+                    let center = pos2(rect.right() - space::M - icon_size / 2.0, rect.center().y);
+                    let area = Rect::from_center_size(center, vec2(icon_size, icon_size));
+                    icons::paint(ui.painter(), area, icon, t.muted);
+                }
             }
         }
         if self.icon_only {

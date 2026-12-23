@@ -11,7 +11,8 @@ use moonlight_core::{
     model::{Action, PersonId, PlayerId},
     scene::{
         AreaKind, Condition, FighterView, GridKind, Life, LifeRule, LifeView, Look, MAX_MAP_BYTES,
-        MAX_NAME, Pt, Scale, Scene, SceneId, Seed, Shape, Size, Token, TokenId, TokenView, Unit,
+        MAX_NAME, PresetKind, Pt, Scale, Scene, SceneId, Seed, Shape, Size, Token, TokenId,
+        TokenView, Unit,
     },
     table::GmError,
 };
@@ -907,6 +908,26 @@ impl Board {
             return;
         };
         field(ui, &mut draft.name, "Nome", MAX_NAME);
+        let player = match draft.sheet {
+            Some(id) => cx.sheets.all.get(&id).and_then(|sheet| sheet.owner),
+            None => draft.owner,
+        };
+        if player.is_none() {
+            let current = PresetKind::resolve(draft.kind, draft.monster.as_deref());
+            let mut kind = current;
+            segmented(
+                ui,
+                t,
+                &mut kind,
+                &[
+                    (PresetKind::Npc, "NPC", "NPC"),
+                    (PresetKind::Monster, "Monstro / inimigo", "Inimigo"),
+                ],
+            );
+            if kind != current {
+                draft.kind = Some(kind);
+            }
+        }
         ui.checkbox(&mut draft.named, "Os jogadores leem o nome");
         ui.horizontal(|ui| {
             ui.label("Tamanho");
@@ -1193,12 +1214,12 @@ impl Board {
                 if gm {
                     self.scene_chips(ui, t, open, cx, out);
                 } else {
-                    self.own_tokens(ui, t);
+                    self.token_bar(ui, t, false);
                 }
             });
         });
         if open && gm && !self.tokens.is_empty() {
-            self.token_bar(ui, t);
+            self.token_bar(ui, t, true);
         }
     }
 
@@ -1287,14 +1308,8 @@ impl Board {
         });
     }
 
-    fn own_tokens(&mut self, ui: &mut Ui, t: &Tokens) {
-        let own: Vec<_> = self
-            .tokens
-            .values()
-            .filter(|t| t.mine)
-            .map(|t| (t.id, t.name.clone().unwrap_or_default()))
-            .collect();
-        if own.is_empty() {
+    fn token_bar(&mut self, ui: &mut Ui, t: &Tokens, gm: bool) {
+        if !gm && !self.tokens.values().any(|token| token.mine) {
             let text = if self.scene.is_some() {
                 "Você não tem token nesta cena"
             } else {
@@ -1303,43 +1318,40 @@ impl Board {
             ui.label(RichText::new(text).color(t.muted));
             return;
         }
-        ScrollArea::horizontal().show(ui, |ui| {
-            for (id, name) in own {
-                let chosen = self.selected.contains(&id);
-                let chip = Btn::new(Kind::Ghost, &name).icon(Icon::Person);
-                if ui
-                    .push_id(id, |ui| chip.selected(chosen).show(ui, t))
-                    .inner
-                    .clicked()
-                {
-                    self.look_at_token(id);
-                }
-            }
-        });
-    }
-
-    fn token_bar(&mut self, ui: &mut Ui, t: &Tokens) {
+        let mut focus = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::XS;
-            let list = ScrollArea::horizontal().id_salt("tokens");
-            list.show(ui, |ui| {
-                let tokens: Vec<_> = self
-                    .tokens
-                    .values()
-                    .map(|t| (t.id, t.name.clone().unwrap_or_default(), t.hidden))
-                    .collect();
-                for (id, name, hidden) in tokens {
-                    let mut chip =
-                        Btn::new(Kind::Ghost, &name).selected(self.selected.contains(&id));
-                    if hidden {
-                        chip = chip.icon(Icon::Secret);
+            ScrollArea::horizontal().id_salt("tokens").show(ui, |ui| {
+                for token in self.tokens.values().filter(|token| gm || token.mine) {
+                    let (icon, color, role) = if token.player {
+                        (Icon::Shield, t.accent_text, "Personagem de jogador")
+                    } else if token.enemy {
+                        (Icon::Monster, t.error, "Monstro ou inimigo")
+                    } else {
+                        (Icon::Person, t.warn, "NPC")
+                    };
+                    let name = token.name.as_deref().unwrap_or("Criatura");
+                    let mut chip = Btn::new(Kind::Ghost, name)
+                        .colored_icon(icon, color)
+                        .selected(self.selected.contains(&token.id));
+                    if token.hidden {
+                        chip = chip.trailing(Icon::Secret);
                     }
-                    if ui.push_id(id, |ui| chip.show(ui, t)).inner.clicked() {
-                        self.look_at_token(id);
+                    let response = ui.push_id(token.id, |ui| chip.show(ui, t)).inner;
+                    let hint = if token.hidden {
+                        format!("{role} · Oculto dos jogadores")
+                    } else {
+                        role.into()
+                    };
+                    if response.on_hover_text(hint).clicked() {
+                        focus = Some(token.id);
                     }
                 }
             });
         });
+        if let Some(id) = focus {
+            self.look_at_token(id);
+        }
     }
 
     fn new_token(&mut self, scene: SceneId, at: Pt, cx: &Context, out: &mut Vec<Ask>) {
@@ -1352,6 +1364,7 @@ impl Board {
             armor: None,
             initiative: 0,
             monster: None,
+            kind: None,
         };
         if let Some(ids) = cx.gm(out, |t| t.add_tokens(scene, &[seed], at, true)) {
             self.turn_to(Tool::Select);

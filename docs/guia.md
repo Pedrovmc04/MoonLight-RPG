@@ -54,6 +54,10 @@
   Se outra aba ocupar o centro, o mapa volta ao começar o arraste.
   A ficha entra visível, uma vez por cena. Monstros e tokens personalizados entram
   ocultos e podem ser usados várias vezes. Cada jogador só move os próprios tokens.
+- **Ícones na barra da cena** — O escudo identifica um personagem de jogador, a silhueta
+  indica um NPC e a criatura com chifres indica um monstro ou inimigo. O olho riscado
+  ao lado do nome indica que o token está oculto. Passe o mouse para conferir a categoria.
+  Em “Editar token”, o mestre pode mudar entre NPC e inimigo nos tokens sem jogador.
 - **Meus tokens** — Na barra direita, abra o peão e use + para criar um NPC ou monstro
   com nome, retrato, cor, tamanho e atributos. O peão ao lado de um monstro cria uma
   cópia personalizável. Para reaproveitar um token sem ficha que já está no mapa,

@@ -96,6 +96,7 @@ impl Monster {
             armor: Some(self.armor),
             initiative: self.initiative,
             monster: Some(self.id.clone()),
+            kind: None,
         }
     }
 }

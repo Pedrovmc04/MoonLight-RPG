@@ -477,6 +477,9 @@ pub struct Token {
     pub conditions: Vec<Condition>,
     /// Entrada da biblioteca de onde veio. Nunca vai aos jogadores.
     pub monster: Option<String>,
+    /// Categoria escolhida pelo mestre, independente da ficha do bestiário.
+    #[serde(default)]
+    pub kind: Option<PresetKind>,
     #[serde(default)]
     pub sight: Sight,
     /// Tocha ou outra luz que ele leva.
@@ -515,6 +518,17 @@ pub enum PresetKind {
     Monster,
 }
 
+impl PresetKind {
+    /// As salas antigas só registravam o vínculo com o bestiário.
+    pub fn resolve(kind: Option<Self>, monster: Option<&str>) -> Self {
+        kind.unwrap_or(if monster.is_some() {
+            Self::Monster
+        } else {
+            Self::Npc
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenPreset {
     pub kind: PresetKind,
@@ -538,6 +552,8 @@ pub struct Seed {
     pub armor: Option<i32>,
     pub initiative: i32,
     pub monster: Option<String>,
+    #[serde(default)]
+    pub kind: Option<PresetKind>,
 }
 
 impl Seed {
@@ -558,6 +574,7 @@ impl Seed {
             initiative: self.initiative,
             conditions: Vec::new(),
             monster: self.monster.clone(),
+            kind: self.kind,
             sight: Sight::default(),
             glow: None,
         }
@@ -1023,6 +1040,9 @@ pub struct TokenView {
     pub sheet: Option<SheetId>,
     /// É de algum jogador.
     pub player: bool,
+    /// Classificação local do mestre. Não revelar inimigos ao jogador.
+    #[serde(skip)]
+    pub enemy: bool,
     /// Só aparece para o mestre.
     pub hidden: bool,
 }

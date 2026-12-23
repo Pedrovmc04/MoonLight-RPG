@@ -1338,6 +1338,7 @@ mod tests {
             mine: true,
             sheet: None,
             player: true,
+            enemy: false,
             hidden: false,
         };
         let monster = TokenView {

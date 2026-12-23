@@ -92,11 +92,7 @@ impl Shelf {
     }
 
     pub fn customize(&mut self, mut seed: Seed) {
-        let kind = if seed.monster.is_some() {
-            PresetKind::Monster
-        } else {
-            PresetKind::Npc
-        };
+        let kind = PresetKind::resolve(seed.kind.take(), seed.monster.as_deref());
         seed.count = 1;
         self.edit(Draft::Preset(None, TokenPreset { kind, seed }));
     }
@@ -119,6 +115,7 @@ impl Shelf {
                         armor: None,
                         initiative: 0,
                         monster: None,
+                        kind: None,
                     });
                 }
             });
@@ -196,7 +193,12 @@ impl Shelf {
             let edit = Btn::icon_only(Icon::Pencil, "Editar token").show(ui, t);
             let (rect, row) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
             row.widget_info(|| WidgetInfo::labeled(Role::Button, true, &seed.name));
-            Dragged::source(&row, || Dragged::Creature(seed.clone()));
+            Dragged::source(&row, || {
+                Dragged::Creature(Seed {
+                    kind: Some(preset.kind),
+                    ..seed.clone()
+                })
+            });
             if row.hovered() || row.dragged() {
                 ui.painter().rect_filled(rect, radius::M, t.hover);
             }

@@ -17,8 +17,8 @@ use crate::{
     scene::{
         BoardUpdate, Combat, CombatView, Condition, Encounter, EncounterId, Fighter, FighterView,
         Fog, FogShape, Life, LifeRule, LifeView, MAX_ENCOUNTERS, MAX_LIFE, MAX_MARKS,
-        MAX_PLAYER_MARKS, MAX_SCENES, MAX_TOKENS, Mark, MarkId, MarkView, PresetId, Pt, Scene,
-        SceneError, SceneId, SceneView, Seed, Shape, Size, Token, TokenId, TokenLibrary,
+        MAX_PLAYER_MARKS, MAX_SCENES, MAX_TOKENS, Mark, MarkId, MarkView, PresetId, PresetKind, Pt,
+        Scene, SceneError, SceneId, SceneView, Seed, Shape, Size, Token, TokenId, TokenLibrary,
         TokenPreset, TokenStyle, TokenView, check_map, cut_tile, decode_map, portrait, tile_count,
         tile_mark, tile_rect,
     },
@@ -417,6 +417,9 @@ impl Table {
             mine,
             sheet: token.sheet.filter(|_| mine),
             player: owner.is_some(),
+            enemy: gm
+                && owner.is_none()
+                && PresetKind::resolve(token.kind, token.monster.as_deref()) == PresetKind::Monster,
             hidden: token.hidden,
         }
     }
@@ -1258,6 +1261,7 @@ impl Table {
             initiative: 0,
             conditions: Vec::new(),
             monster: None,
+            kind: None,
             sight: known.map(|t| t.sight).unwrap_or_default(),
             glow: known.and_then(|t| t.glow),
         };
@@ -1471,6 +1475,7 @@ impl Table {
                 armor: token.armor,
                 initiative: token.initiative,
                 monster: token.monster.clone(),
+                kind: token.kind,
             };
             let same = |s: &&mut Seed| {
                 let one = Seed {
@@ -1856,6 +1861,7 @@ mod tests {
             armor: Some(13),
             initiative: 2,
             monster: Some("goblin".into()),
+            kind: None,
         }
     }
 
@@ -1923,6 +1929,52 @@ mod tests {
         .write_to(&mut out, image::ImageFormat::Png)
         .unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn token_roles_follow_ownership_and_custom_kinds_privately() {
+        let (mut t, _rx, _dir) = table();
+        let scene = t.new_scene("Muralha").unwrap();
+        let mut custom = seed("Sentinela", 1);
+        custom.monster = None;
+        custom.kind = Some(PresetKind::Monster);
+        let mut npc = seed("Guia", 1);
+        npc.kind = Some(PresetKind::Npc);
+        let ids = t
+            .add_tokens(
+                scene,
+                &[custom, npc, seed("Ogro", 1)],
+                Pt::new(200, 200),
+                true,
+            )
+            .unwrap();
+        let mut token = t.find_token(ids[0]).unwrap().clone();
+        let view = t.view_token(PersonId::Gm, &token);
+        assert!(view.enemy && view.hidden && !view.player);
+        assert!(!t.view_token(PersonId::Player(ANA), &token).enemy);
+        assert!(
+            !t.view_token(PersonId::Gm, t.find_token(ids[1]).unwrap())
+                .enemy
+        );
+        assert!(
+            t.view_token(PersonId::Gm, t.find_token(ids[2]).unwrap())
+                .enemy
+        );
+        assert_eq!(t.seeds_of(&ids[..1])[0].kind, Some(PresetKind::Monster));
+        token.owner = Some(ANA);
+        let view = t.view_token(PersonId::Gm, &token);
+        assert!(view.player && !view.enemy);
+        token.owner = None;
+        token.kind = Some(PresetKind::Npc);
+        t.edit_token(token.clone()).unwrap();
+        assert!(!t.view_token(PersonId::Gm, &token).enemy);
+
+        // Uma cena salva antes das categorias continua abrindo.
+        let mut old = serde_json::to_value(&token).unwrap();
+        old.as_object_mut().unwrap().remove("kind");
+        let recovered: Token = serde_json::from_value(old).unwrap();
+        assert_eq!(recovered.kind, None);
+        assert!(!t.view_token(PersonId::Gm, &recovered).enemy);
     }
 
     #[test]

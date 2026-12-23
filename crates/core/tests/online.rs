@@ -736,6 +736,7 @@ fn group(name: &str, count: u8) -> Seed {
         armor: Some(17),
         initiative: 3,
         monster: Some("MONSTRO-DA-BIBLIOTECA".into()),
+        kind: None,
     }
 }
 
