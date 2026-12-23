@@ -36,7 +36,9 @@ const TOKENS_AT_ONCE: usize = 100;
 const MARKS_AT_ONCE: usize = 40;
 
 mod sight;
+mod simulation;
 use sight::Sums;
+pub use simulation::Simulation;
 
 type Result<T, E = GmError> = std::result::Result<T, E>;
 
@@ -1312,7 +1314,7 @@ impl Table {
             let old = self.known_token(*id)?.clone();
             let mut token = old.clone();
             token.at = self.landing(&old, *to)?;
-            self.walk(&old, token.at);
+            self.walk(&old, token.at, PersonId::Gm);
             edits.push(Edit::Token(*id, Some(old), Some(token)));
         }
         self.commit(edits, true)
@@ -1738,7 +1740,7 @@ impl Table {
                 return Err(SceneError::Blocked.into());
             }
         }
-        self.walk(&old, token.at);
+        self.walk(&old, token.at, who);
         self.commit(vec![Edit::Token(id, Some(old), Some(token))], true)
             .map_err(|_| Reject::Storage)
     }

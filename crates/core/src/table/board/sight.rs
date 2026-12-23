@@ -272,7 +272,7 @@ impl Table {
 
     /// Quem anda explora o caminho, não só a chegada. Atravessar uma parede não conta:
     /// foi o mestre que mudou o token de lugar.
-    pub(super) fn walk(&mut self, token: &Token, to: Pt) {
+    pub(super) fn walk(&mut self, token: &Token, to: Pt, who: PersonId) {
         let Some(scene) = self
             .boards
             .scenes
@@ -290,7 +290,14 @@ impl Table {
         let between = |a: i32, b: i32, i: usize| {
             a + (f64::from(b - a) * i as f64 / (stops + 1) as f64).round() as i32
         };
-        for player in self.seats.keys().copied().collect::<Vec<_>>() {
+        let mut players = self.seats.keys().copied().collect::<Vec<_>>();
+        // Na simulação o jogador é local, sem conexão na mesa.
+        if let PersonId::Player(player) = who
+            && !self.seats.contains_key(&player)
+        {
+            players.push(player);
+        }
+        for player in players {
             for i in 1..=stops {
                 let at = Pt::new(between(token.at.x, to.x, i), between(token.at.y, to.y, i));
                 let scene = &self.boards.scenes[&id];
@@ -481,6 +488,80 @@ mod tests {
 
     fn blue(image: &RgbImage) -> usize {
         image.pixels().filter(|p| p[2] > 120).count()
+    }
+
+    #[test]
+    fn simulation_uses_player_sight_and_doors_without_changing_the_table() {
+        let (mut t, _rx, _dir) = table();
+        let mut ana = join(&mut t, ANA, "Ana");
+        let (scene, actor, door) = dungeon(&mut t, false);
+        let foe = t
+            .add_tokens(scene, &[seed("Ogro", 1)], pt(900, 290), false)
+            .unwrap()[0];
+        let secret = t
+            .add_tokens(scene, &[seed("Fantasma", 1)], pt(320, 290), true)
+            .unwrap()[0];
+        let before = t.view(PersonId::Player(ANA));
+        let explored = t.boards.explored.clone();
+        let history = t.boards.undo.len();
+        let _ = drain(&mut ana);
+        let mut sim = t.simulate(actor).unwrap();
+        let mut screen = Copy::default();
+        screen.take(sim.updates().into_iter().map(HostMsg::Board).collect());
+        assert_eq!(screen.scene, before.scene);
+        assert!(screen.tokens[&actor].mine);
+        assert!(!screen.tokens.contains_key(&foe));
+        assert!(!screen.tokens.contains_key(&secret));
+        assert_eq!(
+            sim.move_to(pt(660, 290)),
+            Err(Reject::Scene(SceneError::Covered))
+        );
+        sim.use_door(door).unwrap();
+        screen.take(sim.updates().into_iter().map(HostMsg::Board).collect());
+        assert!(!screen.tokens[&foe].mine);
+        assert!(!screen.tokens.contains_key(&secret));
+        sim.move_to(pt(660, 290)).unwrap();
+        screen.take(sim.updates().into_iter().map(HostMsg::Board).collect());
+        assert!(screen.tokens[&actor].at.x > 600);
+        sim.use_door(door).unwrap();
+        assert_eq!(
+            sim.move_to(pt(540, 290)),
+            Err(Reject::Scene(SceneError::Blocked))
+        );
+        drop(sim);
+        assert!(t.view(PersonId::Player(ANA)) == before);
+        assert_eq!(t.boards.explored, explored);
+        assert_eq!(t.boards.undo.len(), history);
+        assert!(drain(&mut ana).is_empty());
+        assert!(!t.boards.walls[&door].open);
+        assert!(t.find_token(actor).unwrap().at.x < 600);
+    }
+
+    #[test]
+    fn simulation_respects_secret_and_locked_doors_in_unpublished_scenes() {
+        let (mut t, _rx, _dir) = table();
+        let (_, actor, door) = dungeon(&mut t, true);
+        t.activate(None).unwrap();
+        let mut trial = t.simulate(actor).unwrap();
+        let mut screen = Copy::default();
+        screen.take(trial.updates().into_iter().map(HostMsg::Board).collect());
+        assert!(screen.tokens[&actor].mine);
+        assert!(screen.walls.is_empty());
+        assert_eq!(
+            trial.use_door(door),
+            Err(Reject::Scene(SceneError::UnknownWall))
+        );
+        let mut wall = t.boards.walls[&door].clone();
+        wall.secret = false;
+        wall.locked = true;
+        t.edit_walls(vec![wall]).unwrap();
+        let mut next = t.simulate(actor).unwrap();
+        assert_eq!(next.use_door(door), Err(Reject::Scene(SceneError::Locked)));
+        assert_eq!(
+            trial.use_door(door),
+            Err(Reject::Scene(SceneError::UnknownWall))
+        );
+        assert!(t.boards.active.is_none());
     }
 
     #[test]

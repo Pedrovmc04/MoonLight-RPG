@@ -35,6 +35,8 @@ use crate::{
 };
 
 const PING_TIME: Duration = Duration::from_millis(2500);
+mod simulation;
+pub use simulation::Playtest;
 const GLIDE_TIME: f32 = 0.16;
 /// Depois disso, um movimento sem resposta volta para o lugar.
 const PATIENCE: Duration = Duration::from_secs(4);
@@ -59,6 +61,7 @@ impl Dragged {
 
 pub enum Ask {
     Act(Action),
+    Simulate(TokenId),
     Customize(Seed),
     Open(Tab),
     Notice(String),
@@ -144,6 +147,8 @@ pub struct Spot {
 
 #[derive(Default)]
 pub struct Board {
+    /// O mapa do teste pede foco ao abrir e ao recentralizar o personagem.
+    focus_map: bool,
     pub scene: Option<SceneView>,
     fog: Option<Fog>,
     /// O que se vê agora. Só existe na cena com visão.
@@ -439,6 +444,9 @@ impl Board {
         };
         let area = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(area, Sense::click_and_drag());
+        if std::mem::take(&mut self.focus_map) {
+            response.request_focus();
+        }
         response.widget_info(|| WidgetInfo::labeled(egui::Role::Canvas, true, "Mapa da cena"));
         self.area = Some(area);
         let mut camera = self.camera.unwrap_or_else(|| Camera::fit(&scene, area));

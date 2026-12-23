@@ -704,7 +704,21 @@ impl Board {
             });
         });
         if one {
-            if let Some(life) = life_text(&first.life) {
+            if cx.host.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(life) = life_text(&first.life) {
+                        ui.label(life);
+                    }
+                    if Btn::new(Kind::Secondary, "Simular")
+                        .icon(Icon::Play)
+                        .show(ui, t)
+                        .on_hover_text("Simular personagem em uma cópia local da cena")
+                        .clicked()
+                    {
+                        out.push(Ask::Simulate(first.id));
+                    }
+                });
+            } else if let Some(life) = life_text(&first.life) {
                 ui.label(life);
             }
             for c in &first.conditions {
@@ -1400,6 +1414,9 @@ impl Board {
             }
             if gm {
                 let hidden = self.tokens[&id].hidden;
+                if item(ui, "Simular personagem") {
+                    out.push(Ask::Simulate(id));
+                }
                 if item(ui, "Editar token") {
                     self.turn_to(Tool::Select);
                     self.selected = [id].into();

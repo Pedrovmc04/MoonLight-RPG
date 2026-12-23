@@ -439,8 +439,17 @@ impl Store {
     }
 
     fn create_at(path: PathBuf, name: &str) -> Result<Self> {
-        let mut db = Connection::open(&path)?;
+        let db = Connection::open(&path)?;
         Self::configure(&db)?;
+        Self::initialize(db, path, name)
+    }
+
+    /// A simulação não abre o arquivo da mesa nem cria arquivos temporários.
+    pub(crate) fn simulation() -> Result<Self> {
+        Self::initialize(Connection::open_in_memory()?, PathBuf::new(), "Simulação")
+    }
+
+    fn initialize(mut db: Connection, path: PathBuf, name: &str) -> Result<Self> {
         let tx = db.transaction()?;
         tx.execute_batch(SCHEMA_1)?;
         tx.execute_batch(SCHEMA_2)?;

@@ -111,6 +111,7 @@ pub struct Room {
     chat: Chat,
     dice_overlay: DiceOverlay,
     board: Board,
+    playtest: Option<Box<board::Playtest>>,
     extras: Extras,
     tokens: crate::tokens::Shelf,
     desk: DeskView,
@@ -205,6 +206,7 @@ impl Room {
             chat: Chat::default(),
             dice_overlay: DiceOverlay::default(),
             board: Board::default(),
+            playtest: None,
             extras: Extras::default(),
             tokens: crate::tokens::Shelf::default(),
             desk: DeskView::default(),
@@ -556,6 +558,13 @@ impl Room {
         models: &mut Models,
     ) -> bool {
         self.sound.volume(settings);
+        if let (Some(test), Session::Host(host)) = (&mut self.playtest, &self.session) {
+            if test.show(ui, t, host, &self.sheets, &mut self.board) {
+                self.playtest = None;
+                ui.ctx().request_repaint();
+            }
+            return false;
+        }
         if ui.input(|i| {
             i.events
                 .iter()
@@ -1555,6 +1564,14 @@ impl Room {
         for ask in asks {
             match ask {
                 BoardAsk::Act(action) => self.act(action),
+                BoardAsk::Simulate(id) => {
+                    if let Session::Host(host) = &self.session {
+                        match board::Playtest::new(host, id) {
+                            Ok(test) => self.playtest = Some(Box::new(test)),
+                            Err(error) => self.notice(error.to_string()),
+                        }
+                    }
+                }
                 BoardAsk::Customize(seed) => self.tokens.customize(seed),
                 BoardAsk::Open(tab) => self.open(tab),
                 BoardAsk::Notice(text) => self.notice(text),
@@ -2690,6 +2707,76 @@ mod tests {
         screen.frame(vec![]);
         screen.label("Carta.pdf");
         assert!(!screen.labels.iter().any(|(label, _)| label == "Mapa.png"));
+    }
+
+    #[test]
+    fn playtest_moves_only_the_chosen_token_and_returns_to_the_gm() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let scene = screen.room.gm(|t| t.new_scene("Vila"));
+        let seed = srd()
+            .monsters
+            .iter()
+            .find(|m| m.name == "Goblin Warrior")
+            .unwrap()
+            .seed(1);
+        let at = Pt::new(1435, 1085);
+        let actor = screen
+            .room
+            .gm(|t| t.add_tokens(scene, std::slice::from_ref(&seed), at, true))[0];
+        let other = screen
+            .room
+            .gm(|t| t.add_tokens(scene, &[seed], Pt::new(1785, 1085), false))[0];
+        for _ in 0..4 {
+            screen.frame(vec![]);
+        }
+        let start = screen.room.board.tokens[&actor].at;
+        let old_pos = screen.room.board.on_screen(start).unwrap();
+        screen.click(old_pos);
+        screen.frame(vec![]);
+        screen.click(screen.label("Simular"));
+        screen.frame(vec![]);
+        screen.label("Simulação");
+        screen.label("Voltar ao mestre");
+        screen.label("Visão dinâmica desligada");
+        assert!(!screen.labels.iter().any(|(label, _)| label == "Documentos"));
+        let trial = |s: &Screen| s.room.playtest.as_ref().unwrap().board.tokens[&actor].at;
+        let spot = |s: &Screen, p: Pt| {
+            s.room
+                .playtest
+                .as_ref()
+                .unwrap()
+                .board
+                .on_screen(p)
+                .unwrap()
+        };
+        assert!(screen.room.playtest.as_ref().unwrap().board.tokens[&actor].mine);
+        assert!(!screen.room.playtest.as_ref().unwrap().board.tokens[&other].mine);
+        let side = screen.room.board.scene.as_ref().unwrap().grid.side() as i32;
+        let end = Pt::new(start.x + 2 * side, start.y);
+        screen.drag(spot(&screen, start), spot(&screen, end));
+        assert_eq!(trial(&screen), end);
+        assert_eq!(screen.room.board.tokens[&actor].at, start);
+        screen.key(egui::Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(trial(&screen), Pt::new(end.x, end.y + side));
+        screen.click(screen.label("Reiniciar"));
+        assert_eq!(trial(&screen), start);
+        screen.key(egui::Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(trial(&screen), Pt::new(start.x + side, start.y));
+        screen.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(screen.room.playtest.is_none());
+        screen.label("Documentos");
+        assert_eq!(screen.room.board.on_screen(start), Some(old_pos));
+        assert!(screen.room.board.tokens[&actor].hidden);
+        assert_eq!(
+            screen.room.gm(|t| Ok(t.find_token(actor).unwrap().at)),
+            start
+        );
+        screen.click(screen.label("Simular"));
+        screen.frame(vec![]);
+        screen.click(screen.label("Voltar ao mestre"));
+        assert!(screen.room.playtest.is_none());
     }
 
     #[test]

@@ -73,6 +73,14 @@
   secretas. "Luzes" põe tochas e lampiões. Em "Editar" no token, diga até onde ele enxerga no
   escuro e se leva uma luz. "Ver como ele" mostra ao mestre o que aquele token alcança. O que
   já foi visto fica na memória, mais apagado, sem mostrar quem está lá agora.
+- **Simular personagem** — Selecione um token no mapa e clique em "Simular" ou use
+  "Simular personagem" no menu do botão direito. O teste funciona até em cenas que ainda
+  não foram mostradas. Só o token escolhido fica sob seu controle. Se estiver oculto,
+  ele aparece apenas na cópia de teste. Arraste ou use as setas e clique nas portas
+  para testar a passagem. Para testar paredes, ligue a visão em "Configurar cena".
+  "Reiniciar" recarrega a posição e a visão da mesa real. Use Esc ou "Voltar ao mestre"
+  para sair. Movimentos, portas e áreas exploradas durante o teste são descartados.
+  Quem estiver conectado pode continuar jogando enquanto você testa.
 - **Barras laterais** — Passe o mouse sobre um ícone para ver sua função. À esquerda, o
   livro mostra pessoas, documentos e fichas. As espadas abrem o combate. À direita,
   o balão mostra a conversa e os dados, e a varinha abre as magias. O mestre também

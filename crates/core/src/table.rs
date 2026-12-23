@@ -38,7 +38,7 @@ mod board;
 mod desk;
 mod music;
 use board::{Boards, Shown};
-pub use board::{SceneList, TileJob};
+pub use board::{SceneList, Simulation, TileJob};
 pub(crate) use desk::copy_pieces;
 use desk::{Drawer, Given};
 use music::Jukebox;
