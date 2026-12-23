@@ -1,6 +1,9 @@
 //! Painel da esquerda: pessoas na mesa, documentos em pastas, fichas e busca.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 use eframe::egui::{
     Align, Label, Layout, Popup, Rect, RichText, Role, ScrollArea, Sense, Ui, UiBuilder,
@@ -8,6 +11,7 @@ use eframe::egui::{
 };
 use moonlight_core::{
     docs::{self, Doc, DocId, MAX_TITLE},
+    folders::{self, documents as local},
     library::Library,
     model::{Person, PersonId},
     sheet::SheetId,
@@ -25,8 +29,11 @@ use crate::{
 pub enum Click {
     Open(Tab),
     Whisper(PersonId),
-    NewDoc {
+    NewDoc,
+    NewFolder,
+    OpenLocal {
         folder: String,
+        name: String,
     },
     NewSheet,
     /// Posição em “Minhas fichas”.
@@ -35,6 +42,8 @@ pub enum Click {
 
 #[derive(Default)]
 pub struct Files {
+    pub root: Option<PathBuf>,
+    local: local::Listing,
     search: String,
     closed: BTreeSet<String>,
     /// Resultado da última busca; refeito só quando algo muda.
@@ -54,6 +63,27 @@ pub struct Context<'a> {
 }
 
 impl Files {
+    pub fn refresh(&mut self) -> Result<(), String> {
+        if let Some(root) = &self.root {
+            self.local = local::list(root).map_err(|e| folders::explain(&e))?;
+        }
+        Ok(())
+    }
+
+    pub fn reveal(&mut self, folder: &str) {
+        self.search.clear();
+        self.closed.remove(folder);
+    }
+
+    pub fn folders<'a>(&'a self, docs: &'a Documents) -> BTreeSet<&'a str> {
+        self.local
+            .keys()
+            .map(String::as_str)
+            .chain(docs.all.values().map(|d| d.folder.as_str()))
+            .filter(|f| !f.is_empty())
+            .collect()
+    }
+
     pub fn show(&mut self, ui: &mut Ui, t: &Tokens, cx: &Context) -> Option<Click> {
         let mut click = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -72,7 +102,7 @@ impl Files {
             });
             ui.add_space(space::L);
             field(ui, &mut self.search, "Buscar", MAX_TITLE)
-                .on_hover_text("Procura no título e no texto dos documentos, e nas fichas");
+                .on_hover_text("Busca nos documentos, nomes de arquivos e fichas");
             ui.add_space(space::XS);
             let searching = !self.search.trim().is_empty();
             if cx.gm || !cx.docs.all.is_empty() {
@@ -93,14 +123,19 @@ impl Files {
         click: &mut Option<Click>,
     ) {
         heading(ui, "Documentos", |ui| {
-            if cx.gm
-                && Btn::icon_only(Icon::Plus, "Novo documento")
+            if cx.gm {
+                if Btn::icon_only(Icon::Plus, "Novo documento, imagem ou PDF")
                     .show(ui, t)
                     .clicked()
-            {
-                *click = Some(Click::NewDoc {
-                    folder: String::new(),
-                });
+                {
+                    *click = Some(Click::NewDoc);
+                }
+                if Btn::icon_only(Icon::FolderPlus, "Nova pasta")
+                    .show(ui, t)
+                    .clicked()
+                {
+                    *click = Some(Click::NewFolder);
+                }
             }
         });
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -113,9 +148,6 @@ impl Files {
                     .collect();
                 self.found_for = Some(key);
             }
-            if self.found.is_empty() {
-                ui.label(RichText::new("Nenhum documento encontrado.").color(t.muted));
-            }
             for (id, snippet) in &self.found {
                 if let Some(doc) = cx.docs.all.get(id) {
                     doc_row(ui, t, cx, doc, 0, click);
@@ -125,14 +157,30 @@ impl Files {
                     }
                 }
             }
+            let query = docs::fold(self.search.trim());
+            let mut any = !self.found.is_empty();
+            for (folder, names) in &self.local {
+                for name in names {
+                    if docs::fold(name).contains(&query) || docs::fold(folder).contains(&query) {
+                        local_row(ui, t, folder, name, 0, click);
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                ui.label(RichText::new("Nenhum documento encontrado.").color(t.muted));
+            }
             return;
         }
-        if cx.docs.all.is_empty() {
-            let text = "Anotações, lugares, personagens: escreva aqui e mostre quando quiser.";
+        if cx.docs.all.is_empty() && self.local.is_empty() {
+            let text = "Use + para criar um texto ou importar imagens e PDFs.";
             ui.label(RichText::new(text).color(t.muted));
             return;
         }
         let mut folders: BTreeMap<&str, Vec<&Doc>> = BTreeMap::new();
+        for folder in self.local.keys() {
+            folders.entry(folder).or_default();
+        }
         for doc in cx.docs.all.values() {
             folders.entry(&doc.folder).or_default().push(doc);
         }
@@ -165,8 +213,23 @@ impl Files {
                 }
             }
             if open {
+                let indent = usize::from(!folder.is_empty());
+                let files = self
+                    .local
+                    .get(folder)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if inside.is_empty() && files.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(space::L);
+                        ui.label(RichText::new("Pasta vazia").small().color(t.muted));
+                    });
+                }
                 for doc in inside {
-                    doc_row(ui, t, cx, doc, usize::from(!folder.is_empty()), click);
+                    doc_row(ui, t, cx, doc, indent, click);
+                }
+                for name in files {
+                    local_row(ui, t, folder, name, indent, click);
                 }
             }
         }
@@ -283,6 +346,39 @@ fn heading(ui: &mut Ui, name: &str, actions: impl FnOnce(&mut Ui)) {
     });
 }
 
+fn local_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    folder: &str,
+    name: &str,
+    indent: usize,
+    click: &mut Option<Click>,
+) {
+    let pdf = Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let path = if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    };
+    let row = Row {
+        icon: if pdf { Icon::Pdf } else { Icon::Image },
+        name,
+        note: "",
+        label: &format!("Abrir {path} no Windows · Só no seu computador"),
+        active: false,
+        indent,
+        alert: false,
+    };
+    if ui.push_id(("local", &path), |ui| row.show(ui, t)).inner {
+        *click = Some(Click::OpenLocal {
+            folder: folder.into(),
+            name: name.into(),
+        });
+    }
+}
+
 fn doc_row(
     ui: &mut Ui,
     t: &Tokens,
@@ -342,7 +438,12 @@ impl Row<'_> {
         let left = rect.left() + space::S + self.indent as f32 * space::L;
         let center = pos2(left + side / 2.0, rect.center().y);
         let mark = Rect::from_center_size(center, vec2(side, side));
-        let ink = if self.active { t.accent_text } else { t.muted };
+        let ink = match self.icon {
+            Icon::Pdf => t.warn,
+            Icon::Image => t.accent_text,
+            _ if self.active => t.accent_text,
+            _ => t.muted,
+        };
         icons::paint(ui.painter(), mark, self.icon, ink);
         let mut right = rect.right() - space::S;
         if self.alert {

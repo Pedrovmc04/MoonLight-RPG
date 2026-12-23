@@ -64,7 +64,7 @@ impl Picker {
     }
 }
 
-pub use system::open_folder;
+pub use system::{open_document, open_folder};
 
 #[cfg(windows)]
 mod system {
@@ -191,17 +191,29 @@ mod system {
 
     /// Mostra a pasta no Explorador.
     pub fn open_folder(path: &Path) -> io::Result<()> {
+        if !path.is_dir() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        launch(path, true)
+    }
+
+    pub fn open_document(path: &Path) -> io::Result<()> {
+        if !moonlight_core::folders::documents::supported(path) || !path.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        launch(path, false)
+    }
+
+    fn launch(path: &Path, folder: bool) -> io::Result<()> {
         use windows::{
             Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
             core::{HSTRING, w},
         };
-        if !path.is_dir() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        let verb = if folder { w!("explore") } else { w!("open") };
         // SAFETY: os textos vivem até o fim da chamada.
         let done = unsafe {
             let path = HSTRING::from(path);
-            ShellExecuteW(None, w!("explore"), &path, None, None, SW_SHOWNORMAL)
+            ShellExecuteW(None, verb, &path, None, None, SW_SHOWNORMAL)
         };
         // O Windows responde com um número maior que 32 quando dá certo.
         if done.0 as usize > 32 {
@@ -223,6 +235,10 @@ mod system {
     }
 
     pub fn open_folder(_: &std::path::Path) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn open_document(_: &std::path::Path) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }

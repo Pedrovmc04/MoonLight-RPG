@@ -13,7 +13,7 @@ use eframe::egui::{
     StrokeKind, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use moonlight_core::{
-    folders::{Folders, safe_name},
+    folders::{Folders, documents as local, safe_name},
     library::Library,
     model::{Action, Person, PersonId, PlayerId},
     net::{HostSession, NetMode, PlayerSession},
@@ -29,7 +29,7 @@ use crate::{
     design::{COLUMN, DIALOG, Tokens, line, radius, space},
     desk::DeskView,
     dock::{Dock, Node, Pane, Side, Tab},
-    documents::{self, Documents, NewDoc},
+    documents::{self, Created, Documents, NewDoc},
     files::{self, Click, Files},
     icons::{self, Icon},
     models::Models,
@@ -136,14 +136,22 @@ pub struct Room {
 
 impl Room {
     pub fn host(session: HostSession, events: Receiver<Event>, settings: &Settings) -> Self {
-        let stem = session.table(|t| {
-            t.path()
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-        });
-        let key = format!("mestre:{}", stem.unwrap_or_default());
+        let path = session.table(|t| t.path().to_owned());
+        let key = format!(
+            "mestre:{}",
+            path.file_stem().unwrap_or_default().to_string_lossy()
+        );
         let session = Session::Host(session);
-        Self::new(session, events, PersonId::Gm, Status::Local, key, settings)
+        let mut room = Self::new(session, events, PersonId::Gm, Status::Local, key, settings);
+        room.files.root = Some(local::directory(&path));
+        room.refresh_files();
+        room
+    }
+
+    fn refresh_files(&mut self) {
+        if let Err(error) = self.files.refresh() {
+            self.notice(format!("Não foi possível listar os documentos. {error}"));
+        }
     }
 
     pub fn player(
@@ -523,6 +531,13 @@ impl Room {
         models: &mut Models,
     ) -> bool {
         self.sound.volume(settings);
+        if ui.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        }) {
+            self.refresh_files();
+        }
         let width = ui.available_width();
         let narrow = width < NARROW;
         if narrow != self.was_narrow {
@@ -720,7 +735,18 @@ impl Room {
                 self.chat_open = true;
                 self.chat.whisper_to(who);
             }
-            Some(Click::NewDoc { folder }) => self.new_doc = Some(NewDoc::new(folder)),
+            Some(Click::NewDoc) => self.new_doc = Some(NewDoc::default()),
+            Some(Click::NewFolder) => self.new_doc = Some(NewDoc::folder()),
+            Some(Click::OpenLocal { folder, name }) => {
+                if let Some(root) = &self.files.root
+                    && local::file(root, &folder, &name)
+                        .and_then(|path| crate::native::open_document(&path))
+                        .is_err()
+                {
+                    self.notice(format!("Não consegui abrir “{name}”. Confira o arquivo e o aplicativo padrão do Windows."));
+                    self.refresh_files();
+                }
+            }
             Some(Click::NewSheet) => self.new_sheet = Some(NewSheet::new()),
             Some(Click::Bring(at)) => {
                 if let Some(local) = library.sheets.get(at) {
@@ -736,13 +762,33 @@ impl Room {
     }
 
     fn ask_new(&mut self, ui: &Ui, t: &Tokens) {
-        if let (Some(new), Session::Host(host)) = (&mut self.new_doc, &self.session)
-            && let Some(answer) = new.show(ui, t, host)
+        if let (Some(new), Session::Host(host), Some(root)) =
+            (&mut self.new_doc, &self.session, &self.files.root)
+            && let Some(answer) = new.show(ui, t, host, root, &self.files.folders(&self.docs))
         {
+            if !matches!(answer, Created::Cancel) {
+                self.files.reveal(new.destination());
+            }
             self.new_doc = None;
-            if let Some(id) = answer {
-                self.docs.edit(id);
-                self.dock.open(Tab::Doc(id));
+            match answer {
+                Created::Cancel => (),
+                Created::Text(id) => {
+                    self.docs.edit(id);
+                    self.dock.open(Tab::Doc(id));
+                }
+                Created::Folder => self.refresh_files(),
+                Created::Imported(count, error) => {
+                    self.refresh_files();
+                    if let Some(error) = error {
+                        self.notice(error);
+                    } else if count == 1 {
+                        self.good_notice("Arquivo copiado para os documentos da mesa.".into());
+                    } else {
+                        self.good_notice(format!(
+                            "{count} arquivos copiados para os documentos da mesa."
+                        ));
+                    }
+                }
             }
         }
         let people = self.is_gm().then_some(self.people.as_slice());
@@ -829,7 +875,7 @@ impl Room {
     /// Parte das configurações que só existe com uma sala aberta pelo mestre.
     fn room_copy(&mut self, ui: &mut Ui, t: &Tokens, exports: &Folders) {
         ui.label(bold("Cópia da sala"));
-        let text = "Um arquivo só, com conversa, documentos, cenas, mapas, imagens e fichas. Para usar em outro computador, escolha “Importar sala” na tela inicial. Guarde bem: ele também leva a chave do convite.";
+        let text = "A cópia inclui a conversa, os textos, as cenas, os mapas, as imagens incorporadas, as fichas e a chave do convite. Copie a pasta Documentos separadamente para levar os PDFs e as imagens locais. Em outro computador, escolha “Importar sala” na tela inicial.";
         ui.add(Label::new(RichText::new(text).color(t.muted)).wrap());
         let busy = self.exporting.is_some() || self.saving_copy.is_some();
         let label = if self.saving_copy.is_some() {
@@ -1275,7 +1321,7 @@ impl Room {
                 .clicked()
         };
         if self.is_gm() && item(ui, Icon::Document, "Novo documento") {
-            self.new_doc = Some(NewDoc::new(String::new()));
+            self.new_doc = Some(NewDoc::default());
             ui.close();
         }
         if self.connected() && item(ui, Icon::Person, "Nova ficha") {
@@ -1757,6 +1803,7 @@ mod tests {
     use super::*;
 
     struct Screen {
+        labels: Vec<(String, Pos2)>,
         room: Room,
         ctx: egui::Context,
         settings: Settings,
@@ -1790,6 +1837,27 @@ mod tests {
                 self.room.show(ui, &t, settings, library, &mut self.models);
             });
             out.textures_delta.clear();
+            self.labels = out
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    Some((
+                        text.galley.text().to_owned(),
+                        text.pos + text.galley.size() * 0.5,
+                    ))
+                })
+                .collect();
+        }
+
+        fn label(&self, name: &str) -> Pos2 {
+            self.labels
+                .iter()
+                .find(|(s, _)| s == name)
+                .unwrap_or_else(|| panic!("Faltou {name}: {:?}", self.labels))
+                .1
         }
 
         fn go(&mut self, to: Pos2) {
@@ -1804,6 +1872,13 @@ mod tests {
                 pressed,
                 modifiers: Modifiers::NONE,
             }]);
+        }
+
+        fn click(&mut self, at: Pos2) {
+            self.go(at);
+            self.button(true);
+            self.button(false);
+            self.frame(Vec::new());
         }
 
         fn drag(&mut self, from: Pos2, to: Pos2) {
@@ -1852,6 +1927,7 @@ mod tests {
         crate::fonts::install(&ctx);
         crate::design::apply(&ctx, &settings);
         Screen {
+            labels: vec![],
             room: Room::host(session, events, &settings),
             ctx,
             settings,
@@ -1859,6 +1935,91 @@ mod tests {
             models: Models::new(Folders { root: dir.into() }, dir.join("modelos")),
             at: Pos2::ZERO,
         }
+    }
+
+    #[test]
+    fn local_documents_in_sidebar() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let y = screen.label("Documentos").y;
+        screen.click(pos2(171., y));
+        screen.label("Nova pasta");
+        screen.frame(vec![Input::Text("Pistas".into())]);
+        screen.click(screen.label("Criar pasta"));
+        screen.frame(vec![]);
+        screen.label("Pistas");
+        screen.label("Pasta vazia");
+        let folder = dir.path().join("Mina/Documentos/Pistas");
+        assert!(folder.is_dir());
+        let map = dir.path().join("Mapa.png");
+        let pdf = dir.path().join("Carta.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7").unwrap();
+        image::RgbImage::new(4, 4).save(&map).unwrap();
+        screen.click(pos2(203., y));
+        screen.click(screen.label("Imagem ou PDF"));
+        screen.label("Escolher arquivos");
+        screen
+            .room
+            .new_doc
+            .as_mut()
+            .unwrap()
+            .choose_for_test(vec![map, pdf]);
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let at = screen.label("Pasta");
+        screen.click(pos2(825., at.y + 33.));
+        let option = screen
+            .labels
+            .iter()
+            .find(|(name, at)| name == "Pistas" && at.x > 250.)
+            .unwrap_or_else(|| panic!("{:?}", screen.labels))
+            .1;
+        screen.click(option);
+        screen.click(screen.label("Importar"));
+        for _ in 0..100 {
+            screen.frame(vec![]);
+            if screen.room.new_doc.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        screen.frame(vec![]);
+        assert!(folder.join("Mapa.png").exists());
+        assert!(folder.join("Carta.pdf").exists());
+        assert!(screen.room.docs.all.is_empty());
+        screen.label("Mapa.png");
+        screen.label("Carta.pdf");
+        screen.click(screen.label("Pistas"));
+        screen.frame(vec![]);
+        assert!(!screen.labels.iter().any(|(label, _)| label == "Carta.pdf"));
+        screen.click(pos2(203., y));
+        screen.frame(vec![Input::Text("Enigma".into())]);
+        screen.click(screen.label("Criar"));
+        screen.frame(vec![]);
+        screen.label("Enigma");
+        screen.room.finish();
+        drop(screen.room);
+        let (session, events) = HostSession::open(
+            &dir.path().join("Mina.mlroom"),
+            Arc::new(Catalog::built_in()),
+            rt.handle().clone(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        screen.room = Room::host(session, events, &screen.settings);
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        screen.label("Mapa.png");
+        screen.label("Carta.pdf");
+        screen.label("Enigma");
+        screen.click(screen.label("Buscar"));
+        screen.frame(vec![Input::Text("carta".into())]);
+        screen.frame(vec![]);
+        screen.label("Carta.pdf");
+        assert!(!screen.labels.iter().any(|(label, _)| label == "Mapa.png"));
     }
 
     #[test]

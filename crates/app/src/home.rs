@@ -477,7 +477,7 @@ impl Home {
             }
             Dialog::Delete { path, name } => {
                 let heading = format!("Apagar “{name}”?");
-                let detail = "A conversa, os documentos, as fichas e a lista de jogadores somem para sempre. O convite desta sala deixa de funcionar.";
+                let detail = "A conversa, os textos, as fichas e a lista de jogadores somem para sempre. O convite deixa de funcionar. As imagens e os PDFs da pasta Documentos ficam no computador.";
                 if let Some(yes) = confirm(ui.ctx(), t, &heading, detail, "Apagar sala") {
                     if yes {
                         if let Err(e) = delete_room(path) {

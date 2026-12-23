@@ -3,7 +3,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, TryRecvError, channel},
     time::{Duration, Instant},
 };
 
@@ -13,6 +14,7 @@ use eframe::egui::{
 };
 use moonlight_core::{
     docs::{self, Access, Doc, DocId, ImageId, MAX_BODY, MAX_FOLDER, MAX_IMAGE_BYTES, MAX_TITLE},
+    folders::documents as local,
     model::{Person, PersonId},
     net::HostSession,
     table::hidden_links,
@@ -645,59 +647,270 @@ impl Documents {
     }
 }
 
-/// Janela para criar um documento.
+/// Janela de criação. Arquivos avulsos nunca se tornam documentos compartilháveis.
+#[derive(Default)]
 pub struct NewDoc {
-    pub title: String,
-    pub folder: String,
-    pub error: Option<String>,
-    pub fresh: bool,
+    title: String,
+    folder: String,
+    error: Option<String>,
+    focused: bool,
+    folder_only: bool,
+    upload: bool,
+    picker: Option<Picker>,
+    selected: Vec<PathBuf>,
+    copying: Option<Receiver<(usize, Option<String>)>>,
+}
+
+pub enum Created {
+    Cancel,
+    Text(DocId),
+    Folder,
+    Imported(usize, Option<String>),
 }
 
 impl NewDoc {
-    pub fn new(folder: String) -> Self {
+    #[cfg(test)]
+    pub fn choose_for_test(&mut self, paths: Vec<PathBuf>) {
+        self.selected = paths;
+    }
+
+    pub fn folder() -> Self {
         Self {
-            title: String::new(),
-            folder,
-            error: None,
-            fresh: true,
+            folder_only: true,
+            ..Self::default()
         }
     }
 
-    /// `Some(None)` quando desistiu.
-    pub fn show(&mut self, ui: &Ui, t: &Tokens, host: &HostSession) -> Option<Option<DocId>> {
-        let mut cancel = false;
-        let (yes, close) = dialog(ui.ctx(), "new-doc", "Novo documento", |ui| {
-            let text = "Só você vê, até escolher outra coisa.";
-            ui.label(RichText::new(text).color(t.muted));
-            ui.label(bold("Título"));
-            let first = field(ui, &mut self.title, "A taverna, Zé Bigode…", MAX_TITLE);
-            if std::mem::take(&mut self.fresh) {
-                first.request_focus();
+    pub fn destination(&self) -> &str {
+        &self.folder
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &Ui,
+        t: &Tokens,
+        host: &HostSession,
+        root: &Path,
+        folders: &BTreeSet<&str>,
+    ) -> Option<Created> {
+        if let Some(rx) = &self.copying {
+            match rx.try_recv() {
+                Ok((count, error)) => return Some(Created::Imported(count, error)),
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("A cópia foi interrompida.".into())
+                }
+                Err(TryRecvError::Empty) => {
+                    dialog(ui.ctx(), "new-doc", "Importando arquivos", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Copiando e conferindo os arquivos da mesa…");
+                        });
+                    });
+                    return None;
+                }
             }
-            let enter = first.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.label(bold("Pasta"));
-            field(
-                ui,
-                &mut self.folder,
-                "Vazio, ou como Vilões/Norte",
-                MAX_FOLDER,
-            );
+            self.copying = None;
+        }
+        if let Some(paths) = self.picker.as_ref().and_then(Picker::answers) {
+            self.picker = None;
+            if !paths.is_empty() {
+                self.selected = paths;
+                self.error = None;
+            }
+        }
+        let mut cancel = false;
+        let heading = if self.folder_only {
+            "Nova pasta"
+        } else {
+            "Novo documento"
+        };
+        let (yes, close) = dialog(ui.ctx(), "new-doc", heading, |ui| {
+            if !self.folder_only {
+                let old = self.upload;
+                segmented(
+                    ui,
+                    t,
+                    &mut self.upload,
+                    &[
+                        (false, "Documento de texto", "Texto"),
+                        (true, "Imagem ou PDF", "Imagem ou PDF"),
+                    ],
+                );
+                if self.upload != old {
+                    self.error = None;
+                    self.focused = false;
+                }
+            }
+            let mut enter = false;
+            if self.upload {
+                ui.label(RichText::new("Os arquivos ficam na pasta desta mesa. Os originais são preservados e os jogadores não recebem cópias.").color(t.muted));
+                let label = if self.selected.is_empty() {
+                    "Escolher arquivos"
+                } else {
+                    "Trocar arquivos"
+                };
+                if Btn::new(Kind::Secondary, label)
+                    .icon(Icon::Image)
+                    .enabled(self.picker.is_none())
+                    .show(ui, t)
+                    .clicked()
+                {
+                    self.picker = Some(Picker::new(
+                        ui.ctx(),
+                        Ask::Many,
+                        "Escolher imagens e PDFs",
+                        "Imagens e PDFs",
+                        "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.avif;*.pdf",
+                    ));
+                }
+                if !self.selected.is_empty() {
+                    ScrollArea::vertical().max_height(78.).show(ui, |ui| {
+                        for path in &self.selected {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            ui.add(Label::new(name.as_ref()).truncate())
+                                .on_hover_text(path.display().to_string());
+                        }
+                    });
+                }
+            } else {
+                let (label, hint, limit) = if self.folder_only {
+                    ("Nome da pasta", "Lugares ou Lugares/Vila", MAX_FOLDER)
+                } else {
+                    ui.label(
+                        RichText::new("Só você vê o texto até compartilhá-lo.").color(t.muted),
+                    );
+                    ("Título", "A taverna, Zé Bigode…", MAX_TITLE)
+                };
+                ui.label(bold(label));
+                let first = field(ui, &mut self.title, hint, limit);
+                if !self.focused {
+                    first.request_focus();
+                    self.focused = true;
+                }
+                enter = first.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            }
+            if !self.folder_only {
+                ui.label(bold("Pasta"));
+                folder_field(ui, t, &mut self.folder, folders, self.upload);
+            }
             if let Some(error) = &self.error {
                 message(ui, Icon::Alert, t.error, error);
             }
             dialog_buttons(ui, |ui| {
-                let ready = docs::clean_title(&self.title).is_some();
-                let yes = Btn::new(Kind::Primary, "Criar").enabled(ready).show(ui, t);
+                let (label, ready) = if self.upload {
+                    (
+                        "Importar",
+                        !self.selected.is_empty() && self.picker.is_none(),
+                    )
+                } else if self.folder_only {
+                    ("Criar pasta", !self.title.trim().is_empty())
+                } else {
+                    ("Criar", docs::clean_title(&self.title).is_some())
+                };
+                let yes = Btn::new(Kind::Primary, label).enabled(ready).show(ui, t);
                 cancel = Btn::new(Kind::Secondary, "Cancelar").show(ui, t).clicked();
                 (yes.clicked() || enter) && ready
             })
         });
-        if yes {
+        if cancel || close {
+            return Some(Created::Cancel);
+        }
+        if !yes {
+            return None;
+        }
+        if self.folder_only {
+            let folder = docs::clean_folder(&self.title).unwrap_or_default();
+            if folders
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&folder))
+            {
+                self.error = Some("Já existe uma pasta com esse nome.".into());
+            } else {
+                match local::create_folder(root, &folder) {
+                    Ok(()) => {
+                        self.folder = folder;
+                        return Some(Created::Folder);
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+        } else if self.upload {
+            let Ok(folder) = docs::clean_folder(&self.folder) else {
+                self.error = Some("O nome da pasta é longo demais.".into());
+                return None;
+            };
+            if !local::valid_folder(&folder) {
+                self.error = Some("Use um nome válido de pasta do Windows.".into());
+                return None;
+            }
+            self.folder = folder;
+            let paths = std::mem::take(&mut self.selected);
+            let (folder, root, ctx) = (self.folder.clone(), root.to_owned(), ui.ctx().clone());
+            let (tx, rx) = channel();
+            self.copying = Some(rx);
+            std::thread::spawn(move || {
+                let mut count = 0;
+                let mut failed = Vec::new();
+                for path in paths {
+                    match local::import(&root, &folder, &path) {
+                        Ok(_) => count += 1,
+                        Err(e) => failed.push((path, e)),
+                    }
+                }
+                let error = failed.first().map(|(path, error)| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    format!(
+                        "Arquivos importados: {count}. Falhas: {}. {name} — {error}",
+                        failed.len()
+                    )
+                });
+                let _ = tx.send((count, error));
+                ctx.request_repaint();
+            });
+        } else {
             match host.table(|t| t.new_doc(&self.title, &self.folder)) {
-                Ok(id) => return Some(Some(id)),
+                Ok(id) => return Some(Created::Text(id)),
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
-        (cancel || close).then_some(None)
+        None
     }
+}
+
+fn folder_field(
+    ui: &mut Ui,
+    t: &Tokens,
+    folder: &mut String,
+    folders: &BTreeSet<&str>,
+    local_only: bool,
+) {
+    ui.horizontal(|ui| {
+        let side = ui.spacing().interact_size.y;
+        let width = ui.available_width() - side - ui.spacing().item_spacing.x;
+        ui.allocate_ui(vec2(width, side), |ui| {
+            field(ui, folder, "Documentos", MAX_FOLDER);
+        });
+        let choose = Btn::icon_only(Icon::ChevronDown, "Escolher pasta").show(ui, t);
+        Popup::menu(&choose)
+            .align(egui::RectAlign::BOTTOM_END)
+            .show(|ui| {
+                ui.set_width(width);
+                ScrollArea::vertical().max_height(200.).show(ui, |ui| {
+                    for path in std::iter::once("").chain(folders.iter().copied()) {
+                        if local_only && !local::valid_folder(path) {
+                            continue;
+                        }
+                        let label = if path.is_empty() {
+                            "Documentos".into()
+                        } else {
+                            path.replace('/', " / ")
+                        };
+                        if ui.selectable_label(folder == path, label).clicked() {
+                            *folder = path.to_owned();
+                            ui.close();
+                        }
+                    }
+                });
+            });
+    });
 }

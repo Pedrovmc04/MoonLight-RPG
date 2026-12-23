@@ -8,9 +8,16 @@
   O limite é de 100 dados por rolagem e 1000 lados por dado.
 - Enter envia a mensagem; Shift+Enter quebra a linha.
 
-- **Documentos:** só o mestre cria. São escritos em Markdown, com pastas, busca, imagens e
-  links como `[[A taverna]]` ou `[[A taverna|aquele lugar]]`. Cada um começa só para o mestre;
-  o botão ao lado de "Editar" escolhe quem lê. "Mostrar a todos" abre uma aba nos jogadores.
+- **Documentos** — O mestre usa a pasta com + para criar uma pasta, mesmo vazia.
+  Para criar subpastas, escreva `Lugares/Vila`. O botão + à direita abre "Novo documento".
+  Use a seta ao lado de "Pasta" para escolher o destino.
+- **Documento de texto** — Escreva em Markdown, com imagens e links como `[[A taverna]]`
+  ou `[[A taverna|aquele lugar]]`. Cada texto começa privado. O botão ao lado de "Editar"
+  escolhe quem lê. "Mostrar a todos" abre uma aba para os jogadores.
+- **Imagem ou PDF** — Clique em "Escolher arquivos", selecione um ou mais e clique em
+  "Importar". O MoonLight copia os arquivos, preserva os originais e numera nomes repetidos.
+  Busque pelo nome e clique para abrir no aplicativo padrão do Windows. Só o mestre vê
+  esses arquivos na lateral.
 - **Abas:** clique em um arquivo aberto e a aba dele volta. Arraste uma aba até a borda do
   centro para dividir, ou use o botão direito. A arrumação volta na próxima sessão.
 - **Fichas:** clique em uma perícia, resistência ou ataque para rolar no chat. Em campos de
@@ -62,7 +69,11 @@ O convite dá acesso à sala e contém endereços de rede do mestre: envie só a
 
 O que você cria fica em `Documentos\MoonLight-RPG`, com o nome que você deu:
 
-- `Mesas`: uma sala por arquivo `.mlroom`, com tudo dentro.
+- `Mesas` guarda uma sala por arquivo `.mlroom`, com os textos e as imagens incorporadas.
+- `Mesas\<nome do arquivo da sala>\Documentos` guarda as pastas, imagens e PDFs locais.
+  Por exemplo, os de `Mina.mlroom` ficam em `Mesas\Mina\Documentos`. Esses arquivos
+  permanecem no computador ao apagar a sala. Para fazer backup, copie essa pasta também.
+  A exportação `.moonlight` não inclui os arquivos locais.
 - `Mesas\Cópias de segurança`: a sala como era, antes de o programa mudar o formato dela.
 - `Fichas`: as de "Minhas fichas", uma por arquivo. O arquivo muda de nome junto com a ficha.
 - `Modelos`: os modelos de ficha que você criou ou importou.

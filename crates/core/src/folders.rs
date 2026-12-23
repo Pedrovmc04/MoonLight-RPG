@@ -12,6 +12,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub mod documents;
+
 use crate::{
     library,
     store::{self, EXTENSION, StoreError},
@@ -78,6 +80,11 @@ fn candidates(dir: &Path, name: &str, extension: &str) -> impl Iterator<Item = P
 pub fn reserve(dir: &Path, name: &str, extension: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     for path in candidates(dir, name, extension) {
+        // Apagar uma sala preserva seus documentos locais. Outra sala de mesmo
+        // nome deve ganhar uma pasta própria.
+        if extension == EXTENSION && documents::directory(&path).exists() {
+            continue;
+        }
         match fs::File::create_new(&path) {
             Ok(_) => return Ok(path),
             // Uma pasta com esse nome também responde “acesso negado”.
@@ -605,7 +612,7 @@ pub fn copy_all(
         let staging = Folders { root: work.clone() };
         staging.check().map_err(text)?;
         let mut all = Vec::new();
-        walk(&from.root, &mut all).map_err(text)?;
+        walk(&from.root, &mut all, Some(&work)).map_err(text)?;
         for (at, path) in all.iter().enumerate() {
             step(at + 1, all.len());
             let inner = path.strip_prefix(&from.root).map_err(|e| e.to_string())?;
@@ -648,7 +655,7 @@ pub fn copy_all(
 
 /// Todos os arquivos, sem os restos de trabalho nem os auxiliares do SQLite, que entram
 /// junto com a sala.
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, destination: Option<&Path>) -> io::Result<()> {
     let read = match fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         read => read?,
@@ -659,7 +666,12 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if kind.is_dir() {
             if !name.starts_with("importando-") {
-                walk(&path, out)?;
+                // Pastas de documentos podem existir antes do primeiro arquivo.
+                let child = destination.map(|d| d.join(&name));
+                if let Some(to) = &child {
+                    fs::create_dir_all(to)?;
+                }
+                walk(&path, out, child.as_deref())?;
             }
         } else if kind.is_file() {
             let helper = [".tmp", ".parcial", "-wal", "-shm", "-journal"];
@@ -796,7 +808,7 @@ mod tests {
     /// Conteúdo de todos os arquivos, para provar que nada mudou.
     fn picture(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut all = Vec::new();
-        walk(dir, &mut all).unwrap();
+        walk(dir, &mut all, None).unwrap();
         all.sort();
         let read = |p: PathBuf| (p.clone(), fs::read(p).unwrap());
         all.into_iter().map(read).collect()

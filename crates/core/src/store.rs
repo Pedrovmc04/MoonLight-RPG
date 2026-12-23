@@ -263,7 +263,7 @@ pub fn list_rooms(dir: &Path) -> Result<Vec<RoomListing>> {
     let mut rooms = Vec::new();
     for file in fs::read_dir(dir)? {
         let path = file?.path();
-        if path.extension().is_some_and(|e| e == EXTENSION) {
+        if path.extension().is_some_and(|e| e == EXTENSION) && !path.is_dir() {
             let info = room_info(&path);
             rooms.push(RoomListing { path, info });
         }
