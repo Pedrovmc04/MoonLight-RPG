@@ -10,6 +10,7 @@ mod chat;
 mod combat;
 mod design;
 mod desk;
+mod dice_overlay;
 mod dock;
 mod documents;
 mod files;

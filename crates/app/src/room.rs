@@ -16,7 +16,7 @@ use moonlight_core::{
     docs::{self, Access},
     folders::{Folders, documents as local, safe_name},
     library::Library,
-    model::{Action, Person, PersonId, PlayerId},
+    model::{Action, Body, Person, PersonId, PlayerId},
     net::{HostSession, NetMode, PlayerSession},
     sheet::SheetId,
     store::{Decision, EXPORT_EXTENSION},
@@ -29,6 +29,7 @@ use crate::{
     combat::Extras,
     design::{COLUMN, DIALOG, Tokens, line, radius, space},
     desk::DeskView,
+    dice_overlay::DiceOverlay,
     dock::{Dock, Node, Pane, Side, Tab},
     documents::{self, Created, Documents, NewDoc},
     files::{self, Click, DocumentTarget, Files, Sharing},
@@ -108,6 +109,7 @@ pub struct Room {
     pub joined: bool,
     people: Vec<Person>,
     chat: Chat,
+    dice_overlay: DiceOverlay,
     board: Board,
     extras: Extras,
     tokens: crate::tokens::Shelf,
@@ -201,6 +203,7 @@ impl Room {
             joined: false,
             people: Vec::new(),
             chat: Chat::default(),
+            dice_overlay: DiceOverlay::default(),
             board: Board::default(),
             extras: Extras::default(),
             tokens: crate::tokens::Shelf::default(),
@@ -310,6 +313,12 @@ impl Room {
                 entries,
             } => self.chat.history(reset, start, entries),
             Event::Entry(entry) => {
+                if entry.visible_to(self.you)
+                    && let Body::Roll(roll) = &entry.body
+                {
+                    self.dice_overlay
+                        .start(ctx, roll, &entry.from_name, &entry.audience);
+                }
                 self.unread |= !self.right_open || self.right_tab != Tab::Chat;
                 self.chat.push(entry);
             }
@@ -620,6 +629,7 @@ impl Room {
             let asks = self.tokens.dialogs(ui, t, &mut self.board, &cx);
             self.board_asks(asks);
         }
+        self.dice_overlay.show(ui.ctx(), t);
         leave
     }
 
