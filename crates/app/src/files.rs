@@ -60,6 +60,7 @@ enum Source<'a> {
 #[derive(Default)]
 pub struct Files {
     pub root: Option<PathBuf>,
+    pub viewers: crate::viewer::Viewers,
     local: local::Listing,
     search: String,
     closed: BTreeSet<String>,
@@ -206,7 +207,15 @@ impl Files {
             for (folder, names) in &self.local {
                 for name in names {
                     if docs::fold(name).contains(&query) || docs::fold(folder).contains(&query) {
-                        local_row(ui, t, folder, name, 0, click);
+                        local_row(
+                            ui,
+                            t,
+                            folder,
+                            name,
+                            0,
+                            self.viewers.active(cx.dock, folder, name),
+                            click,
+                        );
                         any = true;
                     }
                 }
@@ -270,7 +279,15 @@ impl Files {
                     doc_row(ui, t, cx, doc, indent, click);
                 }
                 for name in files {
-                    local_row(ui, t, folder, name, indent, click);
+                    local_row(
+                        ui,
+                        t,
+                        folder,
+                        name,
+                        indent,
+                        self.viewers.active(cx.dock, folder, name),
+                        click,
+                    );
                 }
             }
             if dragging && let Some(rect) = target {
@@ -478,6 +495,7 @@ fn local_row(
     folder: &str,
     name: &str,
     indent: usize,
+    active: bool,
     click: &mut Option<Click>,
 ) {
     let pdf = Path::new(name)
@@ -492,9 +510,9 @@ fn local_row(
         icon: if pdf { Icon::Pdf } else { Icon::Image },
         name,
         note: "",
-        label: &format!("Abrir {path} no Windows · Só no seu computador"),
+        label: &format!("Abrir {path} em uma aba · Só no seu computador"),
         source: Some(Source::File(folder)),
-        active: false,
+        active,
         indent,
         alert: false,
     };

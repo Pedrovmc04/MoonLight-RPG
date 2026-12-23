@@ -739,13 +739,9 @@ impl Room {
             Some(Click::NewFolder) => self.new_doc = Some(NewDoc::folder()),
             Some(Click::Move { item, to }) => self.move_document(&item, &to),
             Some(Click::OpenLocal { folder, name }) => {
-                if let Some(root) = &self.files.root
-                    && local::file(root, &folder, &name)
-                        .and_then(|path| crate::native::open_document(&path))
-                        .is_err()
-                {
-                    self.notice(format!("Não consegui abrir “{name}”. Confira o arquivo e o aplicativo padrão do Windows."));
-                    self.refresh_files();
+                if self.is_gm() {
+                    let tab = self.files.viewers.open(folder, name);
+                    self.dock.open(tab);
                 }
             }
             Some(Click::NewSheet) => self.new_sheet = Some(NewSheet::new()),
@@ -784,6 +780,9 @@ impl Room {
         match result {
             Ok(()) => {
                 self.files.reveal(to);
+                if item.text.is_none() {
+                    self.files.viewers.moved(&item.from, &item.name, to);
+                }
                 if item.text.is_some()
                     && let Err(error) = self.files.keep_folder(&item.from)
                 {
@@ -1072,6 +1071,7 @@ impl Room {
             });
         }
         self.finish_drag(ui, t, drop);
+        self.files.viewers.sync(&self.dock);
     }
 
     fn content(
@@ -1124,6 +1124,11 @@ impl Room {
                         self.notice(why);
                     }
                 });
+            }
+            Tab::Image(_) | Tab::Pdf(_) => {
+                if let Some(root) = &self.files.root {
+                    self.files.viewers.show(ui, t, tab, root);
+                }
             }
             Tab::Doc(id) => {
                 let cx = documents::Context {
@@ -1232,6 +1237,7 @@ impl Room {
             Tab::Players => "Jogadores".into(),
             Tab::Settings => "Configurações".into(),
             Tab::Doc(id) => self.docs.title(id).unwrap_or("Documento").into(),
+            Tab::Image(_) | Tab::Pdf(_) => self.files.viewers.title(tab).into(),
             Tab::Sheet(id) => self.sheets.name(id).unwrap_or("Ficha").into(),
         }
     }
@@ -1661,6 +1667,8 @@ fn tab_icon(tab: Tab) -> Icon {
         Tab::Players => Icon::People,
         Tab::Settings => Icon::Sliders,
         Tab::Doc(_) => Icon::Document,
+        Tab::Image(_) => Icon::Image,
+        Tab::Pdf(_) => Icon::Pdf,
         Tab::Sheet(_) => Icon::Person,
     }
 }
@@ -1970,6 +1978,66 @@ mod tests {
             models: Models::new(Folders { root: dir.into() }, dir.join("modelos")),
             at: Pos2::ZERO,
         }
+    }
+
+    #[test]
+    fn preview_is_a_central_tab_and_follows_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let root = dir.path().join("Mina/Documentos");
+        local::create_folder(&root, "Pistas").unwrap();
+        image::RgbImage::new(48, 32)
+            .save(root.join("Mapa.png"))
+            .unwrap();
+        #[cfg(windows)]
+        std::fs::write(root.join("Carta.pdf"), crate::viewer::sample_pdf()).unwrap();
+        screen.room.refresh_files();
+        let id = screen.room.gm(|t| t.new_doc("Enigma", ""));
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        screen.click(screen.label("Enigma"));
+        screen.click(screen.label("Mapa.png"));
+        let image = Tab::Image(1);
+        assert_eq!(screen.panes(), vec![vec![Tab::Scene, Tab::Doc(id), image]]);
+        assert!(screen.room.dock.shows(image));
+        let wait = |screen: &mut Screen, tab, page| {
+            for _ in 0..500 {
+                screen.frame(vec![]);
+                if screen.room.files.viewers.rendered(tab, page) {
+                    screen.frame(vec![]);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("O visualizador não terminou de abrir");
+        };
+        wait(&mut screen, image, 1);
+        let zoom = screen.label("100%");
+        screen.click(zoom + vec2(38., 0.));
+        screen.label("125%");
+        screen.drag(screen.label("Mapa.png"), screen.label("Pistas"));
+        assert!(root.join("Pistas/Mapa.png").is_file());
+        screen.click(screen.label("Mapa.png"));
+        assert_eq!(screen.panes()[0].len(), 3);
+        screen.label("125%");
+        #[cfg(windows)]
+        {
+            screen.click(screen.label("Carta.pdf"));
+            let pdf = Tab::Pdf(2);
+            wait(&mut screen, pdf, 1);
+            assert!(screen.room.dock.shows(pdf));
+            let next = screen.label("de 2") + vec2(32., 0.);
+            screen.click(next);
+            wait(&mut screen, pdf, 2);
+            assert_eq!(screen.panes()[0].len(), 4);
+            screen.click(screen.label("Mapa.png"));
+            wait(&mut screen, image, 1);
+            screen.label("125%");
+        }
+        let restored = screen.room.dock.clone().sane();
+        assert!(!restored.contains(image));
+        assert!(restored.contains(Tab::Doc(id)));
     }
 
     #[test]

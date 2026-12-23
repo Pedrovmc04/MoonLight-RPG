@@ -14,6 +14,9 @@ pub enum Tab {
     Players,
     Settings,
     Doc(DocId),
+    /// Identificadores da sessão. Nenhum caminho local vai para as preferências.
+    Image(u32),
+    Pdf(u32),
     Sheet(SheetId),
     Combat,
     Encounters,
@@ -350,7 +353,8 @@ impl Dock {
         if !seen.contains(&Tab::Scene) {
             self.panes_mut()[0].tabs.insert(0, Tab::Scene);
         }
-        self.tidy();
+        // Identificadores de visualizadores só valem durante a sessão.
+        self.keep(|tab| !matches!(tab, Tab::Image(_) | Tab::Pdf(_)));
         self
     }
 

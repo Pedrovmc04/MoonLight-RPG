@@ -20,8 +20,9 @@
   escolhe quem lê. "Mostrar a todos" abre uma aba para os jogadores.
 - **Imagem ou PDF** — Clique em "Escolher arquivos", selecione um ou mais e clique em
   "Importar". O MoonLight copia os arquivos, preserva os originais e numera nomes repetidos.
-  Busque pelo nome e clique para abrir no aplicativo padrão do Windows. Só o mestre vê
-  esses arquivos na lateral.
+  Busque pelo nome e clique para abrir uma aba no centro da mesa. A roda do mouse muda
+  o zoom e o arraste move a visualização. Use as setas ou o número para mudar de página
+  no PDF. Só o mestre vê esses arquivos. As abas locais fecham ao sair da sala.
 - **Abas:** clique em um arquivo aberto e a aba dele volta. Arraste uma aba até a borda do
   centro para dividir, ou use o botão direito. A arrumação volta na próxima sessão.
 - **Fichas:** clique em uma perícia, resistência ou ataque para rolar no chat. Em campos de

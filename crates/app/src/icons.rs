@@ -51,6 +51,7 @@ pub enum Icon {
     People,
     Person,
     Plus,
+    Minus,
     Secret,
     Send,
     Shield,
@@ -418,6 +419,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 (19.5, 20.5),
             ]);
         }
+        Icon::Minus => open(&[(5.0, 12.0), (19.0, 12.0)]),
         Icon::Plus => {
             open(&[(12.0, 5.0), (12.0, 19.0)]);
             open(&[(5.0, 12.0), (19.0, 12.0)]);

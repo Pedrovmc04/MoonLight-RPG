@@ -30,6 +30,7 @@ mod settings_view;
 mod sheet_view;
 mod sheets;
 mod sound_view;
+mod viewer;
 mod widgets;
 
 use std::path::PathBuf;
