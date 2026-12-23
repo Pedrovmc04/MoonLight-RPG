@@ -1945,7 +1945,7 @@ mod tests {
         screen.frame(vec![]);
         screen.frame(vec![]);
         let y = screen.label("Documentos").y;
-        screen.click(pos2(171., y));
+        screen.click(pos2(154., y));
         screen.label("Nova pasta");
         screen.frame(vec![Input::Text("Pistas".into())]);
         screen.click(screen.label("Criar pasta"));
@@ -1958,7 +1958,7 @@ mod tests {
         let pdf = dir.path().join("Carta.pdf");
         std::fs::write(&pdf, b"%PDF-1.7").unwrap();
         image::RgbImage::new(4, 4).save(&map).unwrap();
-        screen.click(pos2(203., y));
+        screen.click(pos2(190., y));
         screen.click(screen.label("Imagem ou PDF"));
         screen.label("Escolher arquivos");
         screen
@@ -1995,7 +1995,7 @@ mod tests {
         screen.click(screen.label("Pistas"));
         screen.frame(vec![]);
         assert!(!screen.labels.iter().any(|(label, _)| label == "Carta.pdf"));
-        screen.click(pos2(203., y));
+        screen.click(pos2(190., y));
         screen.frame(vec![Input::Text("Enigma".into())]);
         screen.click(screen.label("Criar"));
         screen.frame(vec![]);
