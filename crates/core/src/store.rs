@@ -739,6 +739,17 @@ impl Store {
 
 /// Documentos, imagens e fichas.
 impl Store {
+    pub(crate) fn folder_styles(&self) -> Result<docs::FolderStyles> {
+        let text: Option<String> = meta(&self.db, "folder_styles")?;
+        text.map(|s| serde_json::from_str(&s).map_err(|_| StoreError::NotARoom))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn save_folder_styles(&self, styles: &docs::FolderStyles) -> Result<()> {
+        self.set_meta("folder_styles", json(styles))
+    }
+
     pub fn docs(&self) -> Result<Vec<Doc>> {
         let mut chosen: std::collections::HashMap<i64, std::collections::BTreeSet<PlayerId>> =
             Default::default();
@@ -1310,6 +1321,16 @@ impl Store {
             return Err(bad("a quantidade de documentos está"));
         }
         target.put_docs(&docs.iter().collect::<Vec<_>>())?;
+        let styles = self.folder_styles()?;
+        if styles.iter().any(|(path, style)| {
+            path.is_empty()
+                || path.chars().count() > docs::MAX_FOLDER
+                || style.icon.len() > 64
+                || !style.icon.is_ascii()
+        }) {
+            return Err(bad("um ícone de pasta está"));
+        }
+        target.save_folder_styles(&styles)?;
         for id in self.image_ids()? {
             let bytes = self.image(id)?.unwrap_or_default();
             // Mapas podem ser maiores que as imagens dos documentos.
@@ -1881,6 +1902,14 @@ mod tests {
     fn an_exported_room_comes_back_whole() {
         let (here, there) = (tempdir().unwrap(), tempdir().unwrap());
         let store = full_room(here.path());
+        let styles = docs::FolderStyles::from([(
+            "Vila/Tesouros".into(),
+            docs::FolderStyle {
+                icon: "chest".into(),
+                color: Some([96, 20, 208]),
+            },
+        )]);
+        store.save_folder_styles(&styles).unwrap();
         let file = there.path().join("sala.moonlight");
         fs::write(&file, "uma cópia antiga").unwrap();
         store.export(&file).unwrap();
@@ -1891,6 +1920,7 @@ mod tests {
         let imported = import_room(&elsewhere, &file).unwrap();
         assert_eq!((imported.name.as_str(), imported.renewed), ("Mina", false));
         let copy = Store::open(&imported.path).unwrap();
+        assert_eq!(copy.folder_styles().unwrap(), styles);
         assert_eq!(everything(&copy), everything(&store));
         assert_eq!(copy.key().unwrap(), store.key().unwrap());
         assert_eq!(copy.token().unwrap(), store.token().unwrap());

@@ -11,6 +11,11 @@
 - **Documentos** — O mestre usa a pasta com + para criar uma pasta, mesmo vazia.
   Para criar subpastas, escreva `Lugares/Vila`. O botão + à direita abre "Novo documento".
   Use a seta ao lado de "Pasta" para escolher o destino.
+- **Ícones das pastas** — Escolha o símbolo e a cor ao criar a pasta. Para mudar depois,
+  clique no ícone ou use o botão direito no nome. Use a paleta, abra o seletor de cor
+  ou digite um código como `#76A5FF`. Clique em "Salvar" para confirmar. "Restaurar padrão"
+  volta ao símbolo de pasta e à cor do tema. A seta e o nome continuam abrindo e recolhendo
+  a pasta. Cada mesa guarda suas próprias escolhas do mestre.
 - **Escolher uma imagem** — Os seletores de retrato, mapa e imagem no texto começam
   em `Documentos` da mesa atual. A importação de arquivos, salas e modelos começa em
   Downloads. Você pode navegar para outra pasta em qualquer uma dessas janelas.

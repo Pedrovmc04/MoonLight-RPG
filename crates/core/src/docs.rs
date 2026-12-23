@@ -9,6 +9,16 @@ use crate::model::{PlayerId, clean_name, is_deceptive};
 
 pub const MAX_TITLE: usize = 80;
 pub const MAX_FOLDER: usize = 120;
+
+/// Preferências do mestre, por caminho completo da pasta. Não fazem parte de DocView.
+pub type FolderStyles = std::collections::BTreeMap<String, FolderStyle>;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderStyle {
+    pub icon: String,
+    pub color: Option<[u8; 3]>,
+}
+
 /// Caracteres do texto de um documento.
 pub const MAX_BODY: usize = 100_000;
 pub const MAX_DOCS: usize = 2000;

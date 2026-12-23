@@ -948,6 +948,28 @@ impl Table {
         Ok(())
     }
 
+    pub fn folder_styles(&self) -> Result<docs::FolderStyles, GmError> {
+        Ok(self.store.folder_styles()?)
+    }
+
+    pub fn set_folder_style(
+        &mut self,
+        folder: &str,
+        style: docs::FolderStyle,
+    ) -> Result<docs::FolderStyles, GmError> {
+        if folder.is_empty() || folder.chars().count() > docs::MAX_FOLDER {
+            return Err(DocError::BadFolder.into());
+        }
+        let mut styles = self.folder_styles()?;
+        if style == docs::FolderStyle::default() {
+            styles.remove(folder);
+        } else {
+            styles.insert(folder.to_owned(), style);
+        }
+        self.store.save_folder_styles(&styles)?;
+        Ok(styles)
+    }
+
     fn doc(&self, id: DocId) -> Result<&Doc, GmError> {
         self.docs.get(&id).ok_or(GmError::Doc(DocError::Unknown))
     }

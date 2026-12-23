@@ -31,6 +31,7 @@ use crate::{
     dock::{Dock, Node, Pane, Side, Tab},
     documents::{self, Created, Documents, NewDoc},
     files::{self, Click, Files},
+    folder_icons,
     icons::{self, Icon},
     models::Models,
     native::{Ask, Picker},
@@ -119,6 +120,7 @@ pub struct Room {
     /// Uma ficha acabou de ser pedida: a próxima que chegar abre.
     expecting: Option<Instant>,
     new_doc: Option<NewDoc>,
+    folder_editor: Option<folder_icons::Editor>,
     new_sheet: Option<NewSheet>,
     notices: Vec<Notice>,
     pub dock: Dock,
@@ -145,9 +147,16 @@ impl Room {
             "mestre:{}",
             path.file_stem().unwrap_or_default().to_string_lossy()
         );
+        let styles = session.table(|t| t.folder_styles());
         let session = Session::Host(session);
         let mut room = Self::new(session, events, PersonId::Gm, Status::Local, key, settings);
         room.files.root = Some(local::directory(&path));
+        match styles {
+            Ok(styles) => room.files.styles = styles,
+            Err(error) => room.notice(format!(
+                "Não foi possível ler os ícones das pastas. {error}"
+            )),
+        }
         room.refresh_files();
         room
     }
@@ -201,6 +210,7 @@ impl Room {
             waiting: Vec::new(),
             expecting: None,
             new_doc: None,
+            folder_editor: None,
             new_sheet: None,
             notices: Vec::new(),
             unseen: HashSet::new(),
@@ -898,7 +908,11 @@ impl Room {
                 self.chat.whisper_to(who);
             }
             Some(Click::NewDoc) => self.new_doc = Some(NewDoc::default()),
-            Some(Click::NewFolder) => self.new_doc = Some(NewDoc::folder()),
+            Some(Click::NewFolder) => self.folder_editor = Some(folder_icons::Editor::default()),
+            Some(Click::EditFolder(path)) => {
+                let style = self.files.styles.get(&path);
+                self.folder_editor = Some(folder_icons::Editor::edit(path, style));
+            }
             Some(Click::Move { item, to }) => self.move_document(&item, &to),
             Some(Click::OpenLocal { folder, name }) => {
                 if self.is_gm() {
@@ -958,9 +972,29 @@ impl Room {
     }
 
     fn ask_new(&mut self, ui: &Ui, t: &Tokens) {
+        if let (Some(editor), Session::Host(host), Some(root)) =
+            (&mut self.folder_editor, &self.session, &self.files.root)
+            && let Some(outcome) = editor.show(ui, t, host, root, &self.files.folders(&self.docs))
+        {
+            if let folder_icons::Outcome::Saved(path, styles) = outcome {
+                self.files.styles = styles;
+                if !self.files.folders(&self.docs).contains(path.as_str()) {
+                    self.files.reveal(&path);
+                }
+            }
+            self.folder_editor = None;
+            self.refresh_files();
+        }
         if let (Some(new), Session::Host(host), Some(root)) =
             (&mut self.new_doc, &self.session, &self.files.root)
-            && let Some(answer) = new.show(ui, t, host, root, &self.files.folders(&self.docs))
+            && let Some(answer) = new.show(
+                ui,
+                t,
+                host,
+                root,
+                &self.files.folders(&self.docs),
+                &self.files.styles,
+            )
         {
             if !matches!(answer, Created::Cancel) {
                 self.files.reveal(new.destination());
@@ -972,7 +1006,6 @@ impl Room {
                     self.docs.edit(id);
                     self.dock.open(Tab::Doc(id));
                 }
-                Created::Folder => self.refresh_files(),
                 Created::Imported(count, error) => {
                     self.refresh_files();
                     if let Some(error) = error {
@@ -2127,6 +2160,71 @@ mod tests {
             let panes = self.room.dock.panes();
             panes.into_iter().map(|p| p.tabs.clone()).collect()
         }
+    }
+
+    #[test]
+    fn folder_icons_survive_changes_and_cancel_without_moving_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let y = screen.label("Documentos").y;
+        screen.click(pos2(154., y));
+        screen.frame(vec![Input::Text("Vila/Relíquias".into())]);
+        screen.frame(vec![]);
+        let colors = screen.label("Cor do ícone");
+        // Baú na última linha, âmbar na paleta.
+        screen.click(pos2(454., colors.y - 41.));
+        screen.click(pos2(508., colors.y + 34.));
+        screen.label("#F8B851");
+        screen.click(screen.label("Criar pasta"));
+        screen.frame(vec![]);
+        let path = "Vila/Relíquias";
+        let styles = &screen.room.files.styles;
+        assert_eq!(styles[path].icon, "chest");
+        assert_eq!(styles[path].color, Some([248, 184, 81]));
+        assert!(!styles.contains_key("Vila"));
+        let file = dir.path().join("Mina/Documentos/Vila/Relíquias");
+        assert!(file.is_dir());
+        let y = screen.label("Vila / Relíquias").y;
+        screen.click(pos2(48., y));
+        screen.frame(vec![]);
+        screen.label("Personalizar pasta");
+        screen.click(screen.label("#F8B851"));
+        screen.key(egui::Key::A, Modifiers::COMMAND);
+        screen.frame(vec![Input::Text("#123AbC".into())]);
+        screen.click(screen.label("Salvar"));
+        screen.frame(vec![]);
+        let read = |room: &mut Room| room.gm(|t| t.folder_styles());
+        let saved = read(&mut screen.room);
+        assert_eq!(saved[path].color, Some([0x12, 0x3a, 0xbc]));
+        assert_eq!(saved[path].icon, "chest");
+        assert_eq!(screen.room.files.styles, saved);
+        let pos = screen.label("Vila / Relíquias");
+        for pressed in [true, false] {
+            screen.frame(vec![
+                Input::PointerMoved(pos),
+                Input::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        screen.click(screen.label("Restaurar padrão"));
+        screen.click(screen.label("Cancelar"));
+        assert_eq!(read(&mut screen.room), saved);
+        screen.click(pos2(48., y));
+        screen.frame(vec![]);
+        screen.click(screen.label("Restaurar padrão"));
+        screen.click(screen.label("Salvar"));
+        assert!(read(&mut screen.room).is_empty());
+        assert!(file.is_dir());
+        assert_eq!(std::fs::read_dir(file).unwrap().count(), 0);
     }
 
     fn screen(dir: &std::path::Path, rt: &tokio::runtime::Runtime) -> Screen {

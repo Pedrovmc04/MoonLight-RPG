@@ -13,6 +13,7 @@ mod desk;
 mod dock;
 mod documents;
 mod files;
+mod folder_icons;
 mod fonts;
 mod home;
 mod icons;

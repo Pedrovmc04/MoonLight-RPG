@@ -251,7 +251,13 @@ fn accents(ui: &mut Ui, t: &Tokens, settings: &mut Settings) {
 }
 
 /// Bolinha de cor. Sem cor própria, mostra a lua: vale a do tema.
-fn swatch(ui: &mut Ui, t: &Tokens, name: &str, rgb: Option<[u8; 3]>, chosen: bool) -> bool {
+pub(crate) fn swatch(
+    ui: &mut Ui,
+    t: &Tokens,
+    name: &str,
+    rgb: Option<[u8; 3]>,
+    chosen: bool,
+) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(SWATCH, SWATCH), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
     let fill = rgb.map_or(t.raised, |[r, g, b]| Color32::from_rgb(r, g, b));

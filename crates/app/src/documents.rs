@@ -650,7 +650,6 @@ pub struct NewDoc {
     folder: String,
     error: Option<String>,
     focused: bool,
-    folder_only: bool,
     upload: bool,
     picker: Option<Picker>,
     selected: Vec<PathBuf>,
@@ -660,7 +659,6 @@ pub struct NewDoc {
 pub enum Created {
     Cancel,
     Text(DocId),
-    Folder,
     Imported(usize, Option<String>),
 }
 
@@ -668,13 +666,6 @@ impl NewDoc {
     #[cfg(test)]
     pub fn choose_for_test(&mut self, paths: Vec<PathBuf>) {
         self.selected = paths;
-    }
-
-    pub fn folder() -> Self {
-        Self {
-            folder_only: true,
-            ..Self::default()
-        }
     }
 
     pub fn destination(&self) -> &str {
@@ -688,6 +679,7 @@ impl NewDoc {
         host: &HostSession,
         root: &Path,
         folders: &BTreeSet<&str>,
+        styles: &docs::FolderStyles,
     ) -> Option<Created> {
         if let Some(rx) = &self.copying {
             match rx.try_recv() {
@@ -715,27 +707,20 @@ impl NewDoc {
             }
         }
         let mut cancel = false;
-        let heading = if self.folder_only {
-            "Nova pasta"
-        } else {
-            "Novo documento"
-        };
-        let (yes, close) = dialog(ui.ctx(), "new-doc", heading, |ui| {
-            if !self.folder_only {
-                let old = self.upload;
-                segmented(
-                    ui,
-                    t,
-                    &mut self.upload,
-                    &[
-                        (false, "Documento de texto", "Texto"),
-                        (true, "Imagem ou PDF", "Imagem ou PDF"),
-                    ],
-                );
-                if self.upload != old {
-                    self.error = None;
-                    self.focused = false;
-                }
+        let (yes, close) = dialog(ui.ctx(), "new-doc", "Novo documento", |ui| {
+            let old = self.upload;
+            segmented(
+                ui,
+                t,
+                &mut self.upload,
+                &[
+                    (false, "Documento de texto", "Texto"),
+                    (true, "Imagem ou PDF", "Imagem ou PDF"),
+                ],
+            );
+            if self.upload != old {
+                self.error = None;
+                self.focused = false;
             }
             let mut enter = false;
             if self.upload {
@@ -769,26 +754,17 @@ impl NewDoc {
                     });
                 }
             } else {
-                let (label, hint, limit) = if self.folder_only {
-                    ("Nome da pasta", "Lugares ou Lugares/Vila", MAX_FOLDER)
-                } else {
-                    ui.label(
-                        RichText::new("Só você vê o texto até compartilhá-lo.").color(t.muted),
-                    );
-                    ("Título", "A taverna, Zé Bigode…", MAX_TITLE)
-                };
-                ui.label(bold(label));
-                let first = field(ui, &mut self.title, hint, limit);
+                ui.label(RichText::new("Só você vê o texto até compartilhá-lo.").color(t.muted));
+                ui.label(bold("Título"));
+                let first = field(ui, &mut self.title, "A taverna, Zé Bigode…", MAX_TITLE);
                 if !self.focused {
                     first.request_focus();
                     self.focused = true;
                 }
                 enter = first.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
-            if !self.folder_only {
-                ui.label(bold("Pasta"));
-                folder_field(ui, t, &mut self.folder, folders, self.upload);
-            }
+            ui.label(bold("Pasta"));
+            folder_field(ui, t, &mut self.folder, folders, styles, self.upload);
             if let Some(error) = &self.error {
                 message(ui, Icon::Alert, t.error, error);
             }
@@ -798,8 +774,6 @@ impl NewDoc {
                         "Importar",
                         !self.selected.is_empty() && self.picker.is_none(),
                     )
-                } else if self.folder_only {
-                    ("Criar pasta", !self.title.trim().is_empty())
                 } else {
                     ("Criar", docs::clean_title(&self.title).is_some())
                 };
@@ -814,23 +788,7 @@ impl NewDoc {
         if !yes {
             return None;
         }
-        if self.folder_only {
-            let folder = docs::clean_folder(&self.title).unwrap_or_default();
-            if folders
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&folder))
-            {
-                self.error = Some("Já existe uma pasta com esse nome.".into());
-            } else {
-                match local::create_folder(root, &folder) {
-                    Ok(()) => {
-                        self.folder = folder;
-                        return Some(Created::Folder);
-                    }
-                    Err(error) => self.error = Some(error),
-                }
-            }
-        } else if self.upload {
+        if self.upload {
             let Ok(folder) = docs::clean_folder(&self.folder) else {
                 self.error = Some("O nome da pasta é longo demais.".into());
                 return None;
@@ -878,6 +836,7 @@ fn folder_field(
     t: &Tokens,
     folder: &mut String,
     folders: &BTreeSet<&str>,
+    styles: &docs::FolderStyles,
     local_only: bool,
 ) {
     ui.horizontal(|ui| {
@@ -901,7 +860,16 @@ fn folder_field(
                         } else {
                             path.replace('/', " / ")
                         };
-                        if ui.selectable_label(folder == path, label).clicked() {
+                        let clicked = ui
+                            .horizontal(|ui| {
+                                let (rect, response) =
+                                    ui.allocate_exact_size(vec2(17., 17.), egui::Sense::click());
+                                crate::folder_icons::paint(ui, t, rect, styles.get(path));
+                                ui.selectable_label(folder == path, label).clicked()
+                                    || response.clicked()
+                            })
+                            .inner;
+                        if clicked {
                             *folder = path.to_owned();
                             ui.close();
                         }

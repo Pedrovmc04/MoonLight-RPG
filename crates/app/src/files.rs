@@ -32,6 +32,7 @@ pub enum Click {
     Whisper(PersonId),
     NewDoc,
     NewFolder,
+    EditFolder(String),
     Move {
         item: std::sync::Arc<Moving>,
         to: String,
@@ -61,6 +62,7 @@ enum Source<'a> {
 #[derive(Default)]
 pub struct Files {
     pub root: Option<PathBuf>,
+    pub styles: docs::FolderStyles,
     pub viewers: crate::viewer::Viewers,
     local: local::Listing,
     search: String,
@@ -233,7 +235,7 @@ impl Files {
             if dragging {
                 ui.separator();
                 for folder in self.folders(cx.docs) {
-                    let target = folder_row(ui, t, folder, false);
+                    let target = folder_row(ui, t, folder, false, self.styles.get(folder), click);
                     drop_target(ui, t, target.response.rect, folder, click);
                 }
             }
@@ -256,7 +258,7 @@ impl Files {
             let open = !self.closed.contains(folder);
             let mut target = None;
             if !folder.is_empty() {
-                let row = folder_row(ui, t, folder, open);
+                let row = folder_row(ui, t, folder, open, self.styles.get(folder), click);
                 target = Some(row.response.rect);
                 if row.inner && !dragging {
                     if open {
@@ -421,23 +423,80 @@ fn heading(ui: &mut Ui, name: &str, actions: impl FnOnce(&mut Ui)) -> Rect {
     .rect
 }
 
-fn folder_row(ui: &mut Ui, t: &Tokens, folder: &str, open: bool) -> egui::InnerResponse<bool> {
+fn folder_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    folder: &str,
+    open: bool,
+    style: Option<&docs::FolderStyle>,
+    click: &mut Option<Click>,
+) -> egui::InnerResponse<bool> {
     let name = folder.replace('/', " / ");
-    let row = Row {
-        icon: if open {
+    ui.push_id(("folder", folder), |ui| {
+        let height = ui.spacing().interact_size.y - space::XS;
+        let (rect, row) =
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+        row.widget_info(|| WidgetInfo::selected(Role::Button, true, open, format!("Pasta {name}")));
+        let side = height * 0.62;
+        let arrow = Rect::from_center_size(
+            pos2(rect.left() + height * 0.5, rect.center().y),
+            vec2(side, side),
+        );
+        let icon = Rect::from_center_size(
+            arrow.center() + vec2(height * 0.85, 0.),
+            vec2(height, height),
+        );
+        let edit = ui
+            .interact(icon, row.id.with("icon"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        edit.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, true, format!("Personalizar pasta {name}"))
+        });
+        if row.hovered() || edit.hovered() {
+            ui.painter().rect_filled(rect, radius::M, t.hover);
+        }
+        if edit.hovered() {
+            ui.painter().rect_filled(icon, radius::M, t.tint);
+        }
+        focus_ring(ui, t, rect, &row);
+        focus_ring(ui, t, icon, &edit);
+        let chevron = if open {
             Icon::ChevronDown
         } else {
             Icon::ChevronRight
-        },
-        name: &name,
-        note: "",
-        label: &format!("Pasta {name}"),
-        active: false,
-        indent: 0,
-        alert: false,
-        source: None,
-    };
-    ui.push_id(("folder", folder), |ui| row.show(ui, t, None))
+        };
+        icons::paint(ui.painter(), arrow, chevron, t.muted);
+        crate::folder_icons::paint(
+            ui,
+            t,
+            Rect::from_center_size(icon.center(), vec2(side, side)),
+            style,
+        );
+        let text = Rect::from_min_max(
+            pos2(icon.right() + space::XS, rect.top()),
+            rect.right_bottom(),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(text)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.add(
+                    Label::new(RichText::new(&name).color(t.text))
+                        .truncate()
+                        .selectable(false),
+                );
+            },
+        );
+        if edit.clicked() || edit.secondary_clicked() || row.secondary_clicked() {
+            *click = Some(Click::EditFolder(folder.to_owned()));
+        }
+        edit.on_hover_text("Personalizar ícone e cor");
+        row.on_hover_text(format!(
+            "{name}\nBotão direito para personalizar o ícone e a cor."
+        ))
+        .clicked()
+    })
 }
 
 fn drop_target(ui: &Ui, t: &Tokens, rect: Rect, folder: &str, click: &mut Option<Click>) {
@@ -621,7 +680,7 @@ impl Row<'_> {
         focus_ring(ui, t, rect, &response);
         let draggable = sheet.is_some();
         let side = (height * if draggable { 0.84 } else { 0.56 }).round();
-        let left = rect.left() + space::S + self.indent as f32 * space::L;
+        let left = rect.left() + space::S + self.indent as f32 * height;
         let center = pos2(left + side / 2.0, rect.center().y);
         let mark = Rect::from_center_size(center, vec2(side, side));
         let ink = match self.icon {
