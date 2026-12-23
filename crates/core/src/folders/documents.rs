@@ -101,6 +101,34 @@ pub fn file(root: &Path, folder: &str, name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Move dentro da mesma mesa. Reserva o nome antes de renomear para não
+/// substituir um arquivo existente, inclusive se outra janela acabou de criá-lo.
+pub fn move_file(root: &Path, from: &str, name: &str, to: &str) -> Result<(), String> {
+    let source = file(root, from, name).map_err(|e| explain(&e))?;
+    if from == to {
+        return Ok(());
+    }
+    if !valid_folder(to) {
+        return Err("Essa pasta não tem um nome válido no Windows.".into());
+    }
+    let dir = destination(root, to, true).map_err(|e| explain(&e))?;
+    let target = dir.join(name);
+    match fs::File::create_new(&target) {
+        Ok(reservation) => drop(reservation),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "Já existe “{name}” nessa pasta. O arquivo ficou no lugar de origem."
+            ));
+        }
+        Err(e) => return Err(explain(&e)),
+    }
+    if let Err(error) = super::rename(&source, &target) {
+        let _ = fs::remove_file(&target);
+        return Err(explain(&error));
+    }
+    Ok(())
+}
+
 pub fn list(root: &Path) -> io::Result<Listing> {
     let mut listing = Listing::new();
     match destination(root, "", false) {
@@ -146,6 +174,32 @@ mod tests {
         folders::{Folders, copy_all},
         store::EXTENSION,
     };
+
+    #[test]
+    fn moving_files_never_replaces_another_copy_or_leaves_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = directory(&dir.path().join("Vila.mlroom"));
+        let name = "Diário.PDF";
+        let original = dir.path().join(name);
+        fs::write(&original, b"primeiro").unwrap();
+        let source = import(&root, "", &original).unwrap();
+        move_file(&root, "", name, "Pistas/Norte").unwrap();
+        let target = file(&root, "Pistas/Norte", name).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"primeiro");
+        fs::write(&source, b"outro").unwrap();
+        assert!(move_file(&root, "", name, "Pistas/Norte").is_err());
+        assert!(move_file(&root, "", name, "../fora").is_err());
+        assert!(move_file(&root, "", "../Diário.PDF", "Pistas").is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"outro");
+        assert_eq!(fs::read(&target).unwrap(), b"primeiro");
+        move_file(&root, "", name, "").unwrap();
+        move_file(&root, "", name, "Pistas").unwrap();
+        move_file(&root, "Pistas/Norte", name, "").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"primeiro");
+        assert!(list(&root).unwrap()["Pistas/Norte"].is_empty());
+        assert_eq!(fs::read(&original).unwrap(), b"primeiro");
+    }
 
     #[test]
     fn local_only_keeps_originals_and_separates_tables() {

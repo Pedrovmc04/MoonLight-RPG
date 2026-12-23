@@ -737,6 +737,7 @@ impl Room {
             }
             Some(Click::NewDoc) => self.new_doc = Some(NewDoc::default()),
             Some(Click::NewFolder) => self.new_doc = Some(NewDoc::folder()),
+            Some(Click::Move { item, to }) => self.move_document(&item, &to),
             Some(Click::OpenLocal { folder, name }) => {
                 if let Some(root) = &self.files.root
                     && local::file(root, &folder, &name)
@@ -758,6 +759,40 @@ impl Room {
                 }
             }
             None => {}
+        }
+    }
+
+    fn move_document(&mut self, item: &files::Moving, to: &str) {
+        let (Session::Host(host), Some(root)) = (&self.session, &self.files.root) else {
+            return;
+        };
+        if item.from == to {
+            return;
+        }
+        let result = if let Some(id) = item.text {
+            let Some(doc) = self.docs.all.get(&id) else {
+                return;
+            };
+            host.table(|table| table.rename_doc(id, &doc.title, to))
+                .map_err(|e| e.to_string())
+        } else {
+            local::move_file(root, &item.from, &item.name, to)
+        };
+        if item.text.is_none() {
+            self.refresh_files();
+        }
+        match result {
+            Ok(()) => {
+                self.files.reveal(to);
+                if item.text.is_some()
+                    && let Err(error) = self.files.keep_folder(&item.from)
+                {
+                    self.notice(format!(
+                        "O texto foi movido, mas a pasta de origem não pôde ser mantida. {error}"
+                    ));
+                }
+            }
+            Err(error) => self.notice(error),
         }
     }
 
@@ -1935,6 +1970,82 @@ mod tests {
             models: Models::new(Folders { root: dir.into() }, dir.join("modelos")),
             at: Pos2::ZERO,
         }
+    }
+
+    #[test]
+    fn dragging_documents_moves_only_the_requested_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let root = dir.path().join("Mina/Documentos");
+        local::create_folder(&root, "Pistas/Norte").unwrap();
+        std::fs::write(root.join("Mapa.png"), b"imagem").unwrap();
+        std::fs::write(root.join("Carta.pdf"), b"carta").unwrap();
+        screen.room.refresh_files();
+        let id = screen.room.gm(|t| t.new_doc("Enigma", ""));
+        screen.room.gm(|t| t.save_body(id, "Resposta"));
+        let old = screen.room.gm(|t| t.new_doc("Rascunho", "Antiga"));
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let initial = screen.panes();
+        screen.drag(screen.label("Enigma"), screen.label("Pistas"));
+        assert_eq!(screen.room.docs.all[&id].folder, "Pistas");
+        assert_eq!(screen.room.docs.all[&id].body, "Resposta");
+        screen.drag(screen.label("Mapa.png"), screen.label("Pasta vazia"));
+        assert!(root.join("Pistas/Norte/Mapa.png").is_file());
+        screen.click(screen.label("Pistas"));
+        screen.drag(screen.label("Carta.pdf"), screen.label("Pistas"));
+        screen.label("Enigma");
+        assert!(root.join("Pistas/Carta.pdf").is_file());
+        screen.drag(screen.label("Enigma"), screen.label("Documentos"));
+        assert!(screen.room.docs.all[&id].folder.is_empty());
+        screen.drag(screen.label("Carta.pdf"), screen.label("Documentos"));
+        assert!(root.join("Carta.pdf").is_file());
+        screen.drag(screen.label("Carta.pdf"), pos2(550., 400.));
+        assert!(root.join("Carta.pdf").is_file());
+        assert_eq!(screen.panes(), initial);
+        screen.drag(screen.label("Rascunho"), screen.label("Pistas"));
+        assert!(root.join("Antiga").is_dir());
+        assert_eq!(screen.room.docs.all[&old].folder, "Pistas");
+        let start = screen.label("Rascunho");
+        screen.go(start);
+        screen.button(true);
+        screen.go(screen.label("Documentos"));
+        screen.key(egui::Key::Escape, Modifiers::NONE);
+        screen.button(false);
+        screen.frame(vec![]);
+        assert_eq!(screen.room.docs.all[&old].folder, "Pistas");
+        screen.click(screen.label("Buscar"));
+        screen.frame(vec![Input::Text("Mapa".into())]);
+        screen.frame(vec![]);
+        let start = screen.label("Mapa.png");
+        screen.go(start);
+        screen.button(true);
+        screen.go(start + vec2(16., 0.));
+        screen.frame(vec![]);
+        screen.go(screen.label("Pistas"));
+        screen.button(false);
+        screen.frame(vec![]);
+        assert!(root.join("Pistas/Mapa.png").is_file());
+        assert!(!root.join("Pistas/Norte/Mapa.png").exists());
+        screen.label("Carta.pdf");
+        screen.click(screen.label("Enigma"));
+        assert!(screen.room.dock.shows(Tab::Doc(id)));
+        screen.room.finish();
+        drop(screen.room);
+        let (session, events) = HostSession::open(
+            &dir.path().join("Mina.mlroom"),
+            Arc::new(Catalog::built_in()),
+            rt.handle().clone(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        screen.room = Room::host(session, events, &screen.settings);
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        assert_eq!(screen.room.docs.all[&old].folder, "Pistas");
+        screen.label("Antiga");
+        screen.label("Mapa.png");
     }
 
     #[test]

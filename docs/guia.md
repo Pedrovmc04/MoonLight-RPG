@@ -11,6 +11,10 @@
 - **Documentos** — O mestre usa a pasta com + para criar uma pasta, mesmo vazia.
   Para criar subpastas, escreva `Lugares/Vila`. O botão + à direita abre "Novo documento".
   Use a seta ao lado de "Pasta" para escolher o destino.
+- **Organizar documentos** — Arraste o nome de um texto, imagem ou PDF até a pasta
+  destacada e solte. A pasta pode estar fechada. Para tirar o arquivo de uma pasta,
+  solte sobre o título "Documentos". Esc cancela o arraste. Durante uma busca, os
+  destinos aparecem abaixo dos resultados assim que você começa a arrastar.
 - **Documento de texto** — Escreva em Markdown, com imagens e links como `[[A taverna]]`
   ou `[[A taverna|aquele lugar]]`. Cada texto começa privado. O botão ao lado de "Editar"
   escolhe quem lê. "Mostrar a todos" abre uma aba para os jogadores.

@@ -6,8 +6,8 @@ use std::{
 };
 
 use eframe::egui::{
-    Align, Label, Layout, Popup, Rect, RichText, Role, ScrollArea, Sense, Ui, UiBuilder,
-    WidgetInfo, pos2, vec2,
+    self, Align, DragAndDrop, Label, Layout, Popup, Rect, RichText, Role, ScrollArea, Sense, Ui,
+    UiBuilder, WidgetInfo, pos2, vec2,
 };
 use moonlight_core::{
     docs::{self, Doc, DocId, MAX_TITLE},
@@ -31,6 +31,10 @@ pub enum Click {
     Whisper(PersonId),
     NewDoc,
     NewFolder,
+    Move {
+        item: std::sync::Arc<Moving>,
+        to: String,
+    },
     OpenLocal {
         folder: String,
         name: String,
@@ -38,6 +42,19 @@ pub enum Click {
     NewSheet,
     /// Posição em “Minhas fichas”.
     Bring(usize),
+}
+
+/// Carga própria da lateral. Nunca pode ser recebida como ficha ou token no mapa.
+pub struct Moving {
+    pub from: String,
+    pub name: String,
+    /// Apenas os textos têm um identificador no banco da sala.
+    pub text: Option<DocId>,
+}
+
+enum Source<'a> {
+    Text(&'a Doc),
+    File(&'a str),
 }
 
 #[derive(Default)]
@@ -75,6 +92,20 @@ impl Files {
         self.closed.remove(folder);
     }
 
+    /// Nas salas antigas, a pasta só existe no campo do texto. Mantenha o
+    /// destino disponível para arrastar de volta depois que sair o último.
+    pub fn keep_folder(&mut self, folder: &str) -> Result<(), String> {
+        if let Some(root) = &self.root
+            && !folder.is_empty()
+            && local::valid_folder(folder)
+            && !self.local.contains_key(folder)
+        {
+            local::create_folder(root, folder)?;
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
     pub fn folders<'a>(&'a self, docs: &'a Documents) -> BTreeSet<&'a str> {
         self.local
             .keys()
@@ -110,6 +141,11 @@ impl Files {
                 ui.add_space(space::L);
             }
             self.sheets(ui, t, cx, searching, &mut click);
+            if cx.gm
+                && let Some(item) = DragAndDrop::payload::<Moving>(ui.ctx())
+            {
+                drag_preview(ui, t, &item);
+            }
         });
         click
     }
@@ -122,7 +158,12 @@ impl Files {
         searching: bool,
         click: &mut Option<Click>,
     ) {
-        heading(ui, "Documentos", |ui| {
+        let dragging = cx.gm && DragAndDrop::has_payload_of_type::<Moving>(ui.ctx());
+        let root = heading(ui, "Documentos", |ui| {
+            if dragging {
+                ui.label(RichText::new("Raiz").small().color(t.accent_text));
+                return;
+            }
             if cx.gm {
                 if Btn::icon_only(Icon::Plus, "Novo documento, imagem ou PDF")
                     .show(ui, t)
@@ -138,6 +179,9 @@ impl Files {
                 }
             }
         });
+        if dragging {
+            drop_target(ui, t, root, "", click);
+        }
         ui.spacing_mut().item_spacing.y = 2.0;
         if searching {
             let key = (self.search.clone(), cx.docs.revision);
@@ -170,6 +214,13 @@ impl Files {
             if !any {
                 ui.label(RichText::new("Nenhum documento encontrado.").color(t.muted));
             }
+            if dragging {
+                ui.separator();
+                for folder in self.folders(cx.docs) {
+                    let target = folder_row(ui, t, folder, false);
+                    drop_target(ui, t, target.response.rect, folder, click);
+                }
+            }
             return;
         }
         if cx.docs.all.is_empty() && self.local.is_empty() {
@@ -186,25 +237,12 @@ impl Files {
         }
         for (folder, mut inside) in folders {
             inside.sort_by_cached_key(|d| docs::fold(&d.title));
-            let mut open = true;
+            let open = !self.closed.contains(folder);
+            let mut target = None;
             if !folder.is_empty() {
-                open = !self.closed.contains(folder);
-                let name = folder.replace('/', " / ");
-                let row = Row {
-                    icon: if open {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    name: &name,
-                    note: "",
-                    label: &format!("Pasta {name}"),
-                    active: false,
-                    indent: 0,
-                    alert: false,
-                };
-                let shown = ui.push_id(("folder", folder), |ui| row.show(ui, t)).inner;
-                if shown {
+                let row = folder_row(ui, t, folder, open);
+                target = Some(row.response.rect);
+                if row.inner && !dragging {
                     if open {
                         self.closed.insert(folder.to_owned());
                     } else {
@@ -220,10 +258,13 @@ impl Files {
                     .map(Vec::as_slice)
                     .unwrap_or_default();
                 if inside.is_empty() && files.is_empty() {
-                    ui.horizontal(|ui| {
+                    let empty = ui.horizontal(|ui| {
                         ui.add_space(space::L);
                         ui.label(RichText::new("Pasta vazia").small().color(t.muted));
                     });
+                    if let Some(rect) = &mut target {
+                        *rect = rect.union(empty.response.rect);
+                    }
                 }
                 for doc in inside {
                     doc_row(ui, t, cx, doc, indent, click);
@@ -231,6 +272,9 @@ impl Files {
                 for name in files {
                     local_row(ui, t, folder, name, indent, click);
                 }
+            }
+            if dragging && let Some(rect) = target {
+                drop_target(ui, t, rect, folder, click);
             }
         }
     }
@@ -326,6 +370,7 @@ impl Files {
                     active: cx.dock.shows(Tab::Sheet(id)),
                     indent: 0,
                     alert: waiting,
+                    source: None,
                 };
                 if ui.push_id(id, |ui| row.show(ui, t)).inner {
                     *click = Some(Click::Open(Tab::Sheet(id)));
@@ -335,7 +380,7 @@ impl Files {
     }
 }
 
-fn heading(ui: &mut Ui, name: &str, actions: impl FnOnce(&mut Ui)) {
+fn heading(ui: &mut Ui, name: &str, actions: impl FnOnce(&mut Ui)) -> Rect {
     let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -343,7 +388,88 @@ fn heading(ui: &mut Ui, name: &str, actions: impl FnOnce(&mut Ui)) {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.add(Label::new(bold(name)).truncate());
         });
-    });
+    })
+    .response
+    .rect
+}
+
+fn folder_row(ui: &mut Ui, t: &Tokens, folder: &str, open: bool) -> egui::InnerResponse<bool> {
+    let name = folder.replace('/', " / ");
+    let row = Row {
+        icon: if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        },
+        name: &name,
+        note: "",
+        label: &format!("Pasta {name}"),
+        active: false,
+        indent: 0,
+        alert: false,
+        source: None,
+    };
+    ui.push_id(("folder", folder), |ui| row.show(ui, t))
+}
+
+fn drop_target(ui: &Ui, t: &Tokens, rect: Rect, folder: &str, click: &mut Option<Click>) {
+    if !ui.rect_contains_pointer(rect) {
+        return;
+    }
+    let Some(item) = DragAndDrop::payload::<Moving>(ui.ctx()) else {
+        return;
+    };
+    if item.from == folder {
+        return;
+    }
+    ui.painter()
+        .rect_filled(rect, radius::M, t.accent_text.gamma_multiply(0.12));
+    ui.painter().rect_stroke(
+        rect,
+        radius::M,
+        (1.5, t.accent_text),
+        egui::StrokeKind::Inside,
+    );
+    if ui.input(|i| i.pointer.primary_released()) {
+        DragAndDrop::clear_payload(ui.ctx());
+        *click = Some(Click::Move {
+            item,
+            to: folder.into(),
+        });
+    }
+}
+
+fn drag_preview(ui: &Ui, t: &Tokens, item: &Moving) {
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    // Mantém os destinos distantes alcançáveis sem soltar o mouse.
+    let clip = ui.clip_rect();
+    if clip.contains(pos) {
+        let edge = ui.spacing().interact_size.y;
+        let speed =
+            ((clip.top() + edge - pos.y).max(0.0) - (pos.y - clip.bottom() + edge).max(0.0)) * 12.;
+        if speed != 0. {
+            ui.scroll_with_delta(vec2(0., speed * ui.input(|i| i.stable_dt.min(0.05))));
+            ui.ctx().request_repaint();
+        }
+    }
+    let bounds = ui.ctx().content_rect();
+    let at = pos + vec2(16., 14.);
+    egui::Area::new(egui::Id::unique("moving-document"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(at)
+        .constrain_to(bounds)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(t.raised)
+                .show(ui, |ui| {
+                    ui.set_max_width(220.);
+                    ui.add(Label::new(RichText::new(&item.name).color(t.text)).truncate());
+                });
+        });
 }
 
 fn local_row(
@@ -367,6 +493,7 @@ fn local_row(
         name,
         note: "",
         label: &format!("Abrir {path} no Windows · Só no seu computador"),
+        source: Some(Source::File(folder)),
         active: false,
         indent,
         alert: false,
@@ -402,6 +529,7 @@ fn doc_row(
         note: "",
         label: &label,
         active: cx.dock.shows(Tab::Doc(doc.id)),
+        source: cx.gm.then_some(Source::Text(doc)),
         indent,
         alert: false,
     };
@@ -411,6 +539,7 @@ fn doc_row(
 }
 
 struct Row<'a> {
+    source: Option<Source<'a>>,
     icon: Icon,
     name: &'a str,
     note: &'a str,
@@ -424,7 +553,28 @@ impl Row<'_> {
     fn show(self, ui: &mut Ui, t: &Tokens) -> bool {
         let height = ui.spacing().interact_size.y - space::XS;
         let size = vec2(ui.available_width(), height);
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let sense = if self.source.is_some() {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+        if let Some(source) = &self.source {
+            if response.drag_started() {
+                let (from, text) = match source {
+                    Source::Text(doc) => (doc.folder.as_str(), Some(doc.id)),
+                    Source::File(folder) => (*folder, None),
+                };
+                response.dnd_set_drag_payload(Moving {
+                    from: from.into(),
+                    name: self.name.into(),
+                    text,
+                });
+            }
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, self.active, self.label));
         if !ui.is_rect_visible(rect) {
             return false;
@@ -468,7 +618,12 @@ impl Row<'_> {
                 ui.add(Label::new(note).truncate().selectable(false));
             }
         });
-        let label = if self.alert {
+        let label = if self.source.is_some() {
+            format!(
+                "{}\nArraste para uma pasta ou para o título Documentos.",
+                self.label
+            )
+        } else if self.alert {
             format!("{}. Há mudanças para você aceitar ou recusar.", self.label)
         } else {
             self.label.to_owned()
