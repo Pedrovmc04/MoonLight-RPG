@@ -1311,7 +1311,7 @@ impl Models {
             if import.show(ui, t).clicked() && self.importing.is_none() {
                 self.importing = Some(Picker::new(
                     ui.ctx(),
-                    native::Ask::Open,
+                    native::Ask::Import,
                     "Importar modelo de ficha",
                     "Modelo de ficha",
                     "*.json",

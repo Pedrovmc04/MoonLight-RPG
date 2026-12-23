@@ -2559,6 +2559,83 @@ mod tests {
     }
 
     #[test]
+    fn framing_a_portrait_can_be_cancelled_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let mut seed = srd()
+            .monsters
+            .iter()
+            .find(|m| m.name == "Goblin Warrior")
+            .unwrap()
+            .seed(1);
+        seed.name = "Guardião".into();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(256, 256, |x, y| image::Rgb([x as u8, y as u8, 90]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let original = screen.room.gm(|t| t.add_portrait(png.get_ref()));
+        seed.look.image = Some(original);
+        screen.room.tokens.customize(seed);
+        for _ in 0..4 {
+            screen.frame(vec![]);
+        }
+        screen.click(screen.label("Enquadrar"));
+        screen.frame(vec![]);
+        screen.label("Enquadrar retrato");
+        screen.click(screen.label("Imagem inteira"));
+        screen.click(screen.label("Cancelar"));
+        screen.frame(vec![]);
+        screen.label("Novo token");
+        screen.click(screen.label("Enquadrar"));
+        screen.frame(vec![]);
+        screen.label("100");
+        let center = screen
+            .pictures
+            .iter()
+            .find(|r| r.width() > 200. && r.width() < 260.)
+            .unwrap()
+            .center();
+        screen.click(center + vec2(164., 0.));
+        screen.label("90");
+        screen.drag(center, center + vec2(28., 0.));
+        screen.click(screen.label("Aplicar"));
+        screen.frame(vec![]);
+        screen.click(screen.label("Salvar"));
+        screen.frame(vec![]);
+        let saved = screen
+            .room
+            .board
+            .list
+            .library
+            .presets
+            .values()
+            .next()
+            .unwrap()
+            .seed
+            .look
+            .image
+            .unwrap();
+        assert_ne!(saved, original);
+        let bytes = screen.room.gm(|t| Ok(t.image(saved).unwrap().unwrap()));
+        let pic = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let center = pic.get_pixel(128, 128).0;
+        assert!(
+            (125..=130).contains(&center[0]) && center[1] > 146,
+            "{center:?}"
+        );
+        let old = screen.room.gm(|t| Ok(t.image(original).unwrap().unwrap()));
+        assert_eq!(
+            image::load_from_memory(&old)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(128, 128)
+                .0,
+            [128, 128, 90]
+        );
+    }
+
+    #[test]
     fn dragging_sheet_and_custom_tokens_keeps_links_and_portraits() {
         use moonlight_core::scene::{PresetKind, TokenPreset, TokenStyle};
         let dir = tempfile::tempdir().unwrap();

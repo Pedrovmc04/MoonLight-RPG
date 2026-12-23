@@ -10,17 +10,45 @@ use eframe::egui::Context;
 
 #[derive(Debug, Clone)]
 pub enum Ask {
-    Open,
+    Image(PathBuf),
+    Import,
+    ImportMany,
     /// Um ou mais arquivos.
     Many,
     /// Com o nome e a pasta sugeridos.
     Save(String, PathBuf),
 }
 
+#[cfg(any(windows, test))]
+impl Ask {
+    fn initial_folder(&self) -> Option<PathBuf> {
+        match self {
+            Self::Image(room) => moonlight_core::folders::documents::prepare(room).ok(),
+            Self::Import | Self::ImportMany => directories::UserDirs::new()
+                .and_then(|user| user.download_dir().map(ToOwned::to_owned)),
+            Self::Many => None,
+            Self::Save(_, dir) => Some(dir.clone()),
+        }
+    }
+}
+
 /// Uma pergunta em aberto. Guarde e consulte a cada quadro.
 pub struct Picker(Receiver<Vec<PathBuf>>);
 
 impl Picker {
+    pub fn image(ctx: &Context, host: &moonlight_core::net::HostSession, portrait: bool) -> Self {
+        let room = host.table(|table| table.path().to_owned());
+        let (title, formats) = if portrait {
+            (
+                "Escolher retrato",
+                "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.avif",
+            )
+        } else {
+            ("Escolher imagem", "*.png;*.jpg;*.jpeg")
+        };
+        Self::new(ctx, Ask::Image(room), title, "Imagens", formats)
+    }
+
     /// `extensions` separadas por ponto e vírgula, como `*.png;*.jpg`.
     pub fn new(
         ctx: &Context,
@@ -66,6 +94,23 @@ impl Picker {
 
 pub use system::open_folder;
 
+#[cfg(test)]
+#[test]
+fn image_folder_follows_the_room_and_imports_follow_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["Mina", "Vila (2)"] {
+        let ask = Ask::Image(dir.path().join(format!("{name}.mlroom")));
+        let expected = dir.path().join(name).join("Documentos");
+        assert_eq!(ask.initial_folder().as_ref(), Some(&expected));
+        assert!(expected.is_dir());
+    }
+    let downloads =
+        directories::UserDirs::new().and_then(|u| u.download_dir().map(ToOwned::to_owned));
+    assert_eq!(Ask::ImportMany.initial_folder(), downloads);
+    assert_eq!(Ask::Import.initial_folder(), downloads);
+    assert_eq!(Ask::Many.initial_folder(), None);
+}
+
 #[cfg(windows)]
 mod system {
     use std::{
@@ -75,117 +120,124 @@ mod system {
         path::{Path, PathBuf},
     };
 
+    use windows::{
+        Win32::{
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
+            UI::Shell::{
+                Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM,
+                FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+                SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+            },
+        },
+        core::{HSTRING, PCWSTR},
+    };
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-        OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetSaveFileNameW, OFN_EXPLORER, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
     use super::Ask;
 
-    /// Cabe uma escolha de centenas de arquivos.
-    const PATH_MAX: usize = 32_768;
-
     pub fn pick(ask: &Ask, title: &str, kind: &str, extensions: &str) -> Vec<PathBuf> {
+        let Ask::Save(name, dir) = ask else {
+            return open(title, Some((ask, kind, extensions)));
+        };
+        let _ = std::fs::create_dir_all(dir);
         let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
-        // Pares de nome e padrão, com um zero a mais no fim.
         let filter = wide(&format!("{kind} ({extensions})\0{extensions}\0"));
         let title = wide(title);
-        let extension = extensions.split(';').next().unwrap_or("");
-        let extension = wide(extension.trim_start_matches("*."));
-        let mut file = vec![0u16; PATH_MAX];
-        let mut place = Vec::new();
-        if let Ask::Save(name, dir) = ask {
-            // Sem a pasta, o Windows sugere outra.
-            let _ = std::fs::create_dir_all(dir);
-            place = dir.as_os_str().encode_wide().chain([0]).collect();
-            let room = PATH_MAX - 1;
-            for (slot, unit) in file.iter_mut().zip(name.encode_utf16().take(room)) {
-                *slot = unit;
-            }
+        let extension = wide(
+            extensions
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("*."),
+        );
+        let mut file = vec![0u16; 32_768];
+        let place: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let room = file.len() - 1;
+        for (slot, unit) in file.iter_mut().zip(name.encode_utf16().take(room)) {
+            *slot = unit;
         }
-        let common = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
         let mut request = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
             lpstrFilter: filter.as_ptr(),
             lpstrFile: file.as_mut_ptr(),
-            nMaxFile: PATH_MAX as u32,
+            nMaxFile: file.len() as u32,
             lpstrTitle: title.as_ptr(),
-            lpstrInitialDir: if place.is_empty() {
-                std::ptr::null()
-            } else {
-                place.as_ptr()
-            },
+            lpstrInitialDir: place.as_ptr(),
             lpstrDefExt: extension.as_ptr(),
-            Flags: match ask {
-                Ask::Open => common | OFN_FILEMUSTEXIST,
-                Ask::Many => common | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT,
-                Ask::Save(..) => common | OFN_OVERWRITEPROMPT,
-            },
+            Flags: OFN_EXPLORER
+                | OFN_NOCHANGEDIR
+                | OFN_HIDEREADONLY
+                | OFN_PATHMUSTEXIST
+                | OFN_OVERWRITEPROMPT,
             ..Default::default()
         };
-        // SAFETY: todos os ponteiros apontam para vetores terminados em zero que vivem até
-        // o fim da função, e `nMaxFile` é o tamanho real de `file`.
-        let chosen = unsafe {
-            match ask {
-                Ask::Open | Ask::Many => GetOpenFileNameW(&mut request),
-                Ask::Save(..) => GetSaveFileNameW(&mut request),
-            }
-        };
-        if chosen == 0 {
+        // SAFETY: os vetores terminados em zero vivem até o fim da chamada.
+        if unsafe { GetSaveFileNameW(&mut request) } == 0 {
             return Vec::new();
         }
-        let parts = file.split(|u| *u == 0).take_while(|p| !p.is_empty());
-        let mut parts = parts.map(|p| PathBuf::from(OsString::from_wide(p)));
-        let Some(first) = parts.next() else {
-            return Vec::new();
-        };
-        // Com vários, o primeiro é a pasta e os outros são os nomes. Nos outros casos, o
-        // que vem depois do zero é sobra do nome sugerido.
-        let names: Vec<_> = match ask {
-            Ask::Many => parts.map(|name| first.join(name)).collect(),
-            _ => Vec::new(),
-        };
-        if names.is_empty() { vec![first] } else { names }
+        let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+        vec![PathBuf::from(OsString::from_wide(&file[..end]))]
     }
 
     pub fn pick_folder(title: &str) -> Option<PathBuf> {
-        use windows::{
-            Win32::{
-                System::Com::{
-                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
-                    CoInitializeEx, CoTaskMemFree, CoUninitialize,
-                },
-                UI::Shell::{
-                    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog,
-                    IFileOpenDialog, SIGDN_FILESYSPATH,
-                },
-            },
-            core::HSTRING,
-        };
-        let ask = || -> windows::core::Result<PathBuf> {
-            // SAFETY: esta linha de execução é só desta janela e já iniciou o COM; o texto
-            // devolvido é copiado antes de ser solto.
+        open(title, None).pop()
+    }
+
+    fn open(title: &str, files: Option<(&Ask, &str, &str)>) -> Vec<PathBuf> {
+        let choose = || -> windows::core::Result<Vec<PathBuf>> {
+            // SAFETY: o COM foi iniciado nesta thread. Convertemos os nomes antes de liberá-los.
             unsafe {
                 let dialog: IFileOpenDialog =
                     CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-                let options = dialog.GetOptions()?;
-                dialog.SetOptions(
-                    options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
-                )?;
+                let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+                if let Some((ask, kind, pattern)) = files {
+                    if matches!(ask, Ask::Many | Ask::ImportMany) {
+                        options |= FOS_ALLOWMULTISELECT;
+                    }
+                    let name = HSTRING::from(format!("{kind} ({pattern})"));
+                    let formats = HSTRING::from(pattern);
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(name.as_ptr()),
+                        pszSpec: PCWSTR(formats.as_ptr()),
+                    }])?;
+                    // SetFolder tem precedência sobre a última pasta que o Windows lembra.
+                    if let Some(path) = ask.initial_folder() {
+                        let folder: windows::core::Result<IShellItem> =
+                            SHCreateItemFromParsingName(&HSTRING::from(path.as_path()), None);
+                        if let Ok(folder) = folder {
+                            let _ = dialog.SetFolder(&folder);
+                        }
+                    }
+                } else {
+                    options |= FOS_PICKFOLDERS;
+                }
+                dialog.SetOptions(options)?;
                 dialog.SetTitle(&HSTRING::from(title))?;
                 dialog.Show(None)?;
-                let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-                let path = PathBuf::from(OsString::from_wide(name.as_wide()));
-                CoTaskMemFree(Some(name.0.cast()));
-                Ok(path)
+                let items = dialog.GetResults()?;
+                let mut paths = Vec::new();
+                for n in 0..items.GetCount()? {
+                    let name = items.GetItemAt(n)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                    paths.push(PathBuf::from(OsString::from_wide(name.as_wide())));
+                    CoTaskMemFree(Some(name.0.cast()));
+                }
+                Ok(paths)
             }
         };
-        // SAFETY: cada início que deu certo tem o seu fim, na mesma linha de execução.
+        // SAFETY: cada início bem-sucedido é encerrado na mesma thread.
         unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-            let path = ask().ok();
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                return Vec::new();
+            }
+            let paths = choose().unwrap_or_default();
             CoUninitialize();
-            path
+            paths
         }
     }
 

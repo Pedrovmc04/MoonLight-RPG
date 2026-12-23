@@ -23,6 +23,7 @@ mod markdown;
 mod models;
 mod native;
 mod place;
+mod portrait;
 mod room;
 mod scene;
 mod settings;

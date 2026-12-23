@@ -63,6 +63,11 @@ fn destination(root: &Path, folder: &str, create: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Na primeira escolha de imagem a mesa ainda pode não ter anexos.
+pub fn prepare(room: &Path) -> io::Result<PathBuf> {
+    destination(&directory(room), "", true)
+}
+
 pub fn create_folder(root: &Path, folder: &str) -> Result<(), String> {
     if !valid_folder(folder) || folder.is_empty() {
         return Err("Use um nome válido de pasta do Windows.".into());

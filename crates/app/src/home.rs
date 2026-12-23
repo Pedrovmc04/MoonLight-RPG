@@ -382,7 +382,7 @@ impl Home {
             self.done = None;
             self.choosing = Some(Picker::new(
                 ui.ctx(),
-                Ask::Open,
+                Ask::Import,
                 "Importar sala",
                 "Sala do MoonLight-RPG",
                 "*.moonlight",

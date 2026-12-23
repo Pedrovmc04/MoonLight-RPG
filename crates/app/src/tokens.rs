@@ -6,20 +6,20 @@ use eframe::egui::{
     vec2,
 };
 use moonlight_core::{
-    docs::{MAX_IMAGE_BYTES, fold},
+    docs::fold,
     scene::{Life, Look, MAX_NAME, PresetId, PresetKind, Seed, Size, TokenPreset, TokenStyle},
     sheet::SheetId,
 };
 
 use crate::{
     board::{Ask, Board, Context, Dragged},
-    board_ui::{look_form, numbers_form, read},
+    board_ui::{look_form, numbers_form},
     design::{self, Tokens, line, radius, space},
     dock::Tab,
     icons::Icon,
     images::{Images, State},
     map::{initials, rgb},
-    native::{Ask as FileAsk, Picker},
+    portrait::Studio,
     widgets::{
         Btn, Kind, bold, confirm, dialog, dialog_buttons, empty_state, field, focus_ring,
         segmented, title,
@@ -71,7 +71,7 @@ pub struct Shelf {
 
 struct Editor {
     draft: Draft,
-    picker: Option<Picker>,
+    studio: Studio,
 }
 
 enum Draft {
@@ -83,7 +83,7 @@ impl Shelf {
     fn edit(&mut self, draft: Draft) {
         self.editing = Some(Editor {
             draft,
-            picker: None,
+            studio: Studio::default(),
         });
     }
 
@@ -255,16 +255,19 @@ impl Shelf {
         let Some(editor) = &mut self.editing else {
             return out;
         };
-        if let Some(answer) = editor.picker.as_ref().and_then(Picker::answer) {
-            editor.picker = None;
-            if let Some(path) = answer
-                && let Some(bytes) = read(&path, MAX_IMAGE_BYTES, &mut out)
-                && let Some(id) = cx.gm(&mut out, |table| table.add_portrait(&bytes))
-            {
+        if editor.studio.busy() {
+            let was_framing = editor.studio.framing();
+            if let Some(id) = editor.studio.show(ui, t, cx, &mut out) {
                 match &mut editor.draft {
                     Draft::Sheet(_, style) => style.look.image = Some(id),
                     Draft::Preset(_, p) => p.seed.look.image = Some(id),
                 }
+            }
+            if was_framing || editor.studio.framing() {
+                if !editor.studio.framing() {
+                    ui.ctx().request_repaint();
+                }
+                return out;
             }
         }
         let heading = match editor.draft {
@@ -277,14 +280,14 @@ impl Shelf {
             let height = (ui.ctx().content_rect().height() - 200.0).max(120.0);
             ScrollArea::vertical()
                 .max_height(height)
-                .show(ui, |ui| editor.form(ui, t, board, cx));
+                .show(ui, |ui| editor.form(ui, t, board, cx, &mut out));
             let valid = match &editor.draft {
                 Draft::Sheet(id, _) => cx.sheets.all.contains_key(id),
                 Draft::Preset(_, p) => !p.seed.name.trim().is_empty(),
             };
             dialog_buttons(ui, |ui| {
                 let save = Btn::new(Kind::Primary, "Salvar")
-                    .enabled(valid && editor.picker.is_none())
+                    .enabled(valid && !editor.studio.busy())
                     .show(ui, t)
                     .clicked();
                 cancel = Btn::new(Kind::Ghost, "Cancelar").show(ui, t).clicked();
@@ -319,7 +322,14 @@ impl Shelf {
 }
 
 impl Editor {
-    fn form(&mut self, ui: &mut Ui, t: &Tokens, board: &mut Board, cx: &Context) {
+    fn form(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        board: &mut Board,
+        cx: &Context,
+        out: &mut Vec<Ask>,
+    ) {
         let (name, look, size) = match &mut self.draft {
             Draft::Preset(_, p) => {
                 segmented(
@@ -356,21 +366,15 @@ impl Editor {
                 (name, &mut style.look, &mut style.size)
             }
         };
-        let mut pick = false;
         ui.horizontal(|ui| {
             let (pic, _) = ui.allocate_exact_size(Vec2::splat(space::XL * 3.0), Sense::hover());
             portrait(ui.painter(), t, &mut board.images, pic, name, *look);
-            ui.vertical(|ui| look_form(ui, t, look, self.picker.is_none(), &mut pick));
+            ui.vertical(|ui| {
+                if let Some(action) = look_form(ui, t, look, !self.studio.busy()) {
+                    self.studio.start(action, *look, ui, cx, out);
+                }
+            });
         });
-        if pick {
-            self.picker = Some(Picker::new(
-                ui.ctx(),
-                FileAsk::Open,
-                "Escolher retrato",
-                "Imagens",
-                "*.png;*.jpg;*.jpeg",
-            ));
-        }
         ui.horizontal(|ui| {
             ui.label("Tamanho");
             ComboBox::from_id_salt("token-size")

@@ -287,6 +287,11 @@ impl View {
     }
 }
 
+/// Decodifica com os mesmos formatos e orientação usados na aba de imagens.
+pub fn read_image(path: PathBuf) -> Result<ColorImage, String> {
+    read_page(path, false, 1, 3072).map(|page| page.image)
+}
+
 #[cfg(windows)]
 fn read_page(path: PathBuf, pdf: bool, number: u32, limit: u32) -> Result<Page, String> {
     use windows::{

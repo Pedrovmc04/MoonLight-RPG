@@ -528,6 +528,7 @@ impl Lens<'_> {
         }
         match look.picture {
             Some(texture) => {
+                painter.circle_filled(center, radius, color);
                 let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
                 let tint = Color32::WHITE.gamma_multiply(faded);
                 let round = CornerRadius::same(radius.min(255.0) as u8);

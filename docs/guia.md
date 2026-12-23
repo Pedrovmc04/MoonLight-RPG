@@ -11,6 +11,14 @@
 - **Documentos** — O mestre usa a pasta com + para criar uma pasta, mesmo vazia.
   Para criar subpastas, escreva `Lugares/Vila`. O botão + à direita abre "Novo documento".
   Use a seta ao lado de "Pasta" para escolher o destino.
+- **Escolher uma imagem** — Os seletores de retrato, mapa e imagem no texto começam
+  em `Documentos` da mesa atual. A importação de arquivos, salas e modelos começa em
+  Downloads. Você pode navegar para outra pasta em qualquer uma dessas janelas.
+- **Enquadrar retrato** — Arraste a imagem dentro do círculo e use a roda para aproximar
+  ou afastar. Clique nos valores de zoom e rotação para digitar um número. As setas giram
+  90° e “Imagem inteira” encaixa a arte no círculo. “Aplicar” confirma o recorte.
+  Na edição de fichas e modelos, finalize com “Salvar”. O arquivo original fica intacto.
+  Depois de reabrir o editor, use “Trocar” para voltar ao original sem o recorte.
 - **Organizar documentos** — Arraste o nome de um texto, imagem ou PDF até a pasta
   destacada e solte. A pasta pode estar fechada. Para tirar o arquivo de uma pasta,
   solte sobre o título "Documentos". Esc cancela o arraste. Durante uma busca, os

@@ -7,7 +7,6 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind, Ui, UiBuilder, vec2,
 };
 use moonlight_core::{
-    docs::MAX_IMAGE_BYTES,
     light::{Ambient, Glow, Light, MAX_REACH, Sight, Wall, WallId, WallKind},
     model::{Action, PersonId, PlayerId},
     scene::{
@@ -24,7 +23,8 @@ use crate::{
     dock::Tab,
     icons::Icon,
     map::rgb,
-    native::{Ask as FileAsk, Picker},
+    native::Picker,
+    portrait::{self, Studio},
     widgets::{
         Btn, Kind, bold, confirm, decimal, dialog, dialog_buttons, field, inline_icon, segmented,
     },
@@ -81,11 +81,6 @@ impl Default for Paint {
     }
 }
 
-enum Pick {
-    Map(SceneId),
-    Portrait(TokenId),
-}
-
 #[derive(Default)]
 pub struct Forms {
     pub editing: Option<TokenId>,
@@ -100,7 +95,8 @@ pub struct Forms {
     /// Cópia em edição e o original de quando ela foi feita.
     scene: Option<(Scene, Scene)>,
     token: Option<(Token, Token)>,
-    picker: Option<(Pick, Picker)>,
+    picker: Option<(SceneId, Picker)>,
+    portrait: Option<(TokenId, Studio)>,
     damage: i32,
     condition: String,
     turns: u32,
@@ -910,7 +906,6 @@ impl Board {
         let Some((_, draft)) = &mut self.forms.token else {
             return;
         };
-        let mut pick = false;
         field(ui, &mut draft.name, "Nome", MAX_NAME);
         ui.checkbox(&mut draft.named, "Os jogadores leem o nome");
         ui.horizontal(|ui| {
@@ -923,13 +918,19 @@ impl Board {
                     }
                 });
         });
-        look_form(
-            ui,
-            t,
-            &mut draft.look,
-            self.forms.picker.is_none(),
-            &mut pick,
-        );
+        let free = self
+            .forms
+            .portrait
+            .as_ref()
+            .is_none_or(|(_, studio)| !studio.busy());
+        if let Some(action) = look_form(ui, t, &mut draft.look, free) {
+            let (target, studio) = self
+                .forms
+                .portrait
+                .get_or_insert_with(|| (id, Studio::default()));
+            *target = id;
+            studio.start(action, draft.look, ui, cx, out);
+        }
         ui.horizontal(|ui| {
             ui.label("Ficha");
             let name = draft.sheet.and_then(|s| cx.sheets.name(s));
@@ -956,9 +957,6 @@ impl Board {
         }
         let scale = self.scene.as_ref().map(|s| s.scale);
         sight_form(ui, t, scale, &mut draft.sight, &mut draft.glow);
-        if pick {
-            self.pick(ui, Pick::Portrait(id));
-        }
         self.save_token(ui, cx, out);
     }
 
@@ -1143,8 +1141,8 @@ impl Board {
         if rule != self.list.life_rule {
             cx.gm(out, |t| t.set_life_rule(rule));
         }
-        if pick {
-            self.pick(ui, Pick::Map(now.id));
+        if pick && let Some(host) = cx.host {
+            self.forms.picker = Some((now.id, Picker::image(ui.ctx(), host, false)));
         }
         if clear {
             self.forms.unmapping = Some(now.clone());
@@ -1155,48 +1153,21 @@ impl Board {
         }
     }
 
-    fn pick(&mut self, ui: &Ui, what: Pick) {
-        let picker = Picker::new(
-            ui.ctx(),
-            FileAsk::Open,
-            "Escolher imagem",
-            "Imagens",
-            "*.png;*.jpg;*.jpeg",
-        );
-        self.forms.picker = Some((what, picker));
-    }
-
     fn picked(&mut self, cx: &Context, out: &mut Vec<Ask>) {
-        let Some((what, picker)) = &self.forms.picker else {
+        let Some((scene, picker)) = &self.forms.picker else {
             return;
         };
         let Some(answer) = picker.answer() else {
             return;
         };
-        if let Some(path) = answer {
-            match what {
-                Pick::Map(id) => {
-                    if let Some(bytes) = read(&path, MAX_MAP_BYTES, out) {
-                        cx.gm(out, |t| t.set_map(*id, Some(&bytes)));
-                        self.fit();
-                    }
-                }
-                Pick::Portrait(id) => {
-                    if let Some(bytes) = read(&path, MAX_IMAGE_BYTES, out) {
-                        cx.gm(out, |t| {
-                            let image = t.add_portrait(&bytes)?;
-                            let token = t.find_token(*id).cloned();
-                            let mut token = token.ok_or(GmError::Scene(
-                                moonlight_core::scene::SceneError::UnknownToken,
-                            ))?;
-                            token.look.image = Some(image);
-                            t.edit_token(token)
-                        });
-                    }
-                }
-            }
-        }
+        let id = *scene;
         self.forms.picker = None;
+        if let Some(path) = answer
+            && let Some(bytes) = read(&path, MAX_MAP_BYTES, out)
+        {
+            cx.gm(out, |t| t.set_map(id, Some(&bytes)));
+            self.fit();
+        }
     }
 
     /// Barra de baixo: cenas e tokens.
@@ -1517,6 +1488,26 @@ impl Board {
     }
 
     pub fn dialogs(&mut self, ui: &Ui, t: &Tokens, cx: &Context, out: &mut Vec<Ask>) {
+        if let Some((id, studio)) = &mut self.forms.portrait
+            && studio.busy()
+            && let Some(image) = studio.show(ui, t, cx, out)
+        {
+            let target = *id;
+            let changed = cx.gm(out, |table| {
+                let mut token = table.find_token(target).cloned().ok_or(GmError::Scene(
+                    moonlight_core::scene::SceneError::UnknownToken,
+                ))?;
+                token.look.image = Some(image);
+                table.edit_token(token)
+            });
+            if changed.is_some()
+                && let Some((saved, draft)) = &mut self.forms.token
+                && draft.id == target
+            {
+                saved.look.image = Some(image);
+                draft.look.image = Some(image);
+            }
+        }
         let ctx = ui.ctx();
         if let Some(name) = &mut self.forms.naming_scene {
             let (done, close) = ask_text(ui, t, "Nova cena", "Nome da cena", name, "Criar cena");
@@ -1605,20 +1596,43 @@ fn scrolled(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
         });
 }
 
-pub fn look_form(ui: &mut Ui, t: &Tokens, look: &mut Look, free: bool, pick: &mut bool) {
+pub fn look_form(ui: &mut Ui, t: &Tokens, look: &mut Look, free: bool) -> Option<portrait::Action> {
+    let mut action = None;
     inks(ui, t, &mut look.color);
     ui.horizontal_wrapped(|ui| {
         let label = if look.image.is_some() {
-            "Trocar imagem"
+            "Trocar"
         } else {
             "Pôr imagem"
         };
         let image = Btn::new(Kind::Secondary, label).icon(Icon::Image);
-        *pick = image.enabled(free).show(ui, t).clicked() && free;
-        if look.image.is_some() && Btn::new(Kind::Ghost, "Tirar").show(ui, t).clicked() {
+        if image
+            .enabled(free)
+            .show(ui, t)
+            .on_hover_text("Escolher imagem para o retrato")
+            .clicked()
+        {
+            action = Some(portrait::Action::Choose);
+        }
+        if look.image.is_some()
+            && Btn::new(Kind::Secondary, "Enquadrar")
+                .icon(Icon::Fit)
+                .enabled(free)
+                .show(ui, t)
+                .clicked()
+        {
+            action = Some(portrait::Action::Adjust);
+        }
+        if look.image.is_some()
+            && Btn::new(Kind::Ghost, "Tirar")
+                .enabled(free)
+                .show(ui, t)
+                .clicked()
+        {
             look.image = None;
         }
     });
+    action
 }
 
 /// Vida, defesa e iniciativa de quem não tem ficha.

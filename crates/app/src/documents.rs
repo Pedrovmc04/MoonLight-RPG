@@ -403,7 +403,9 @@ impl Documents {
     fn editor(&mut self, ui: &mut Ui, t: &Tokens, doc: &Doc, cx: &Context) {
         let id = Id::unique(("doc-text", doc.id));
         ui.horizontal_wrapped(|ui| {
-            self.toolbar(ui, t, doc.id, id);
+            if let Some(host) = cx.host {
+                self.toolbar(ui, t, doc.id, id, host);
+            }
             let view = &self.views[&doc.id];
             let (text, color) = match (&view.error, view.changed) {
                 (Some(_), _) => return,
@@ -447,7 +449,7 @@ impl Documents {
         });
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, t: &Tokens, id: DocId, edit: Id) {
+    fn toolbar(&mut self, ui: &mut Ui, t: &Tokens, id: DocId, edit: Id, host: &HostSession) {
         let ctx = ui.ctx().clone();
         for (name, tip, mark) in [
             ("N", "Negrito", ("**", "**")),
@@ -486,13 +488,7 @@ impl Documents {
         let image = Btn::icon_only(Icon::Image, "Inserir imagem PNG ou JPEG")
             .enabled(self.picker.is_none());
         if image.show(ui, t).clicked() && self.picker.is_none() {
-            let picker = Picker::new(
-                &ctx,
-                Ask::Open,
-                "Escolher imagem",
-                "Imagens",
-                "*.png;*.jpg;*.jpeg",
-            );
+            let picker = Picker::image(&ctx, host, false);
             self.picker = Some((id, picker));
         }
     }
@@ -757,7 +753,7 @@ impl NewDoc {
                 {
                     self.picker = Some(Picker::new(
                         ui.ctx(),
-                        Ask::Many,
+                        Ask::ImportMany,
                         "Escolher imagens e PDFs",
                         "Imagens e PDFs",
                         "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tif;*.tiff;*.avif;*.pdf",
