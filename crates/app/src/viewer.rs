@@ -34,6 +34,17 @@ impl Viewers {
         self.find(folder, name).is_some_and(|tab| dock.shows(tab))
     }
 
+    pub fn close_matching(&mut self, dock: &mut Dock, matches: impl Fn(&str, &str) -> bool) {
+        self.views.retain(|tab, view| {
+            if matches(&view.folder, &view.name) {
+                dock.close(*tab);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub fn open(&mut self, folder: String, name: String) -> Tab {
         if let Some(tab) = self.find(&folder, &name) {
             return tab;

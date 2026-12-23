@@ -1040,6 +1040,28 @@ impl Table {
         self.save_docs(vec![doc])
     }
 
+    pub fn change_doc_access(
+        &mut self,
+        ids: &[DocId],
+        change: impl Fn(&Access) -> Access,
+    ) -> Result<(), GmError> {
+        let mut changed = Vec::new();
+        for id in ids {
+            let doc = self.doc(*id)?;
+            let access = change(&doc.access);
+            if access != doc.access {
+                changed.push(Doc {
+                    access,
+                    ..doc.clone()
+                });
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.save_docs(changed)
+    }
+
     /// Libera para todos e abre nas telas dos jogadores.
     pub fn show_doc(&mut self, id: DocId) -> Result<(), GmError> {
         self.set_access(id, Access::Everyone)?;
@@ -1056,10 +1078,54 @@ impl Table {
     pub fn delete_doc(&mut self, id: DocId) -> Result<(), GmError> {
         self.doc(id)?;
         self.store.delete_doc(id)?;
-        self.docs.remove(&id);
-        self.events.send(Event::DocGone(id));
-        self.sync_docs();
+        self.docs_deleted(&[id]);
         Ok(())
+    }
+
+    pub fn delete_document_folder(
+        &mut self,
+        folder: &str,
+    ) -> Result<(docs::FolderStyles, Option<String>), String> {
+        use crate::folders::{documents as local, explain};
+
+        if folder.is_empty() || docs::clean_folder(folder).as_deref() != Ok(folder) {
+            return Err(DocError::BadFolder.to_string());
+        }
+        let ids: Vec<_> = self
+            .docs
+            .values()
+            .filter(|doc| docs::in_folder(&doc.folder, folder))
+            .map(|doc| doc.id)
+            .collect();
+        let mut styles = self.folder_styles().map_err(|e| e.to_string())?;
+        styles.retain(|path, _| !docs::in_folder(path, folder));
+        let root = local::directory(self.store.path());
+        let staged = if local::valid_folder(folder) {
+            local::stage_folder(&root, folder).map_err(|e| explain(&e))?
+        } else {
+            None
+        };
+        if let Err(error) = self.store.delete_docs(&ids, Some(&styles)) {
+            if let Some(folder) = staged
+                && let Err(restore) = folder.restore()
+            {
+                return Err(format!(
+                    "{error} Não foi possível restaurar a pasta: {restore}"
+                ));
+            }
+            return Err(error.to_string());
+        }
+        self.docs_deleted(&ids);
+        let warning = staged.and_then(|folder| folder.discard().err());
+        Ok((styles, warning))
+    }
+
+    fn docs_deleted(&mut self, ids: &[DocId]) {
+        for id in ids {
+            self.docs.remove(id);
+            self.events.send(Event::DocGone(*id));
+        }
+        self.sync_docs();
     }
 
     fn save_docs(&mut self, mut changed: Vec<Doc>) -> Result<(), GmError> {

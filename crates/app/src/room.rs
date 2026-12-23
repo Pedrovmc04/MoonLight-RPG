@@ -13,6 +13,7 @@ use eframe::egui::{
     StrokeKind, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use moonlight_core::{
+    docs::{self, Access},
     folders::{Folders, documents as local, safe_name},
     library::Library,
     model::{Action, Person, PersonId, PlayerId},
@@ -30,7 +31,7 @@ use crate::{
     desk::DeskView,
     dock::{Dock, Node, Pane, Side, Tab},
     documents::{self, Created, Documents, NewDoc},
-    files::{self, Click, Files},
+    files::{self, Click, DocumentTarget, Files, Sharing},
     folder_icons,
     icons::{self, Icon},
     models::Models,
@@ -120,6 +121,7 @@ pub struct Room {
     /// Uma ficha acabou de ser pedida: a próxima que chegar abre.
     expecting: Option<Instant>,
     new_doc: Option<NewDoc>,
+    deleting_document: Option<DocumentTarget>,
     folder_editor: Option<folder_icons::Editor>,
     new_sheet: Option<NewSheet>,
     notices: Vec<Notice>,
@@ -210,6 +212,7 @@ impl Room {
             waiting: Vec::new(),
             expecting: None,
             new_doc: None,
+            deleting_document: None,
             folder_editor: None,
             new_sheet: None,
             notices: Vec::new(),
@@ -610,6 +613,7 @@ impl Room {
                 self.browser(ui, t, settings, models);
             });
         self.ask_remove(ui, t);
+        self.confirm_document_deletion(ui, t);
         self.ask_new(ui, t);
         if self.is_gm() {
             let cx = board_context!(self);
@@ -908,6 +912,8 @@ impl Room {
                 self.chat.whisper_to(who);
             }
             Some(Click::NewDoc) => self.new_doc = Some(NewDoc::default()),
+            Some(Click::Delete(target)) => self.deleting_document = Some(target),
+            Some(Click::Share(target, change)) => self.share_documents(&target, change),
             Some(Click::NewFolder) => self.folder_editor = Some(folder_icons::Editor::default()),
             Some(Click::EditFolder(path)) => {
                 let style = self.files.styles.get(&path);
@@ -931,6 +937,127 @@ impl Room {
                 }
             }
             None => {}
+        }
+    }
+
+    fn share_documents(&mut self, target: &DocumentTarget, change: Sharing) {
+        let Session::Host(host) = &self.session else {
+            return;
+        };
+        let ids: Vec<_> = self
+            .docs
+            .all
+            .values()
+            .filter(|doc| target.includes(doc))
+            .map(|doc| doc.id)
+            .collect();
+        let people = self
+            .people
+            .iter()
+            .filter(|p| !p.removed)
+            .filter_map(|p| match p.id {
+                PersonId::Player(id) => Some(id),
+                PersonId::Gm => None,
+            });
+        self.docs.flush(host, true);
+        let result = host.table(|table| {
+            table.change_doc_access(&ids, |access| {
+                let (id, grant) = match change {
+                    Sharing::Everyone => return Access::Everyone,
+                    Sharing::Nobody => return Access::GmOnly,
+                    Sharing::Player(id, grant) => (id, grant),
+                };
+                if access.allows(id) == grant {
+                    return access.clone();
+                }
+                let mut players = match access {
+                    Access::GmOnly => Default::default(),
+                    Access::Players(players) => players.clone(),
+                    Access::Everyone => people.clone().collect(),
+                };
+                if grant {
+                    players.insert(id);
+                } else {
+                    players.remove(&id);
+                }
+                if players.is_empty() {
+                    Access::GmOnly
+                } else {
+                    Access::Players(players)
+                }
+            })
+        });
+        if let Err(error) = result {
+            self.notice(error.to_string());
+        }
+    }
+
+    fn confirm_document_deletion(&mut self, ui: &Ui, t: &Tokens) {
+        let Some(target) = &self.deleting_document else {
+            return;
+        };
+        let Session::Host(host) = &self.session else {
+            self.deleting_document = None;
+            return;
+        };
+        let (name, detail, action) = match target {
+            DocumentTarget::Text(id) => {
+                let Some(name) = self.docs.title(*id) else {
+                    self.deleting_document = None;
+                    return;
+                };
+                (
+                    name,
+                    "O texto será excluído também para os jogadores que podiam ler.",
+                    "Excluir documento",
+                )
+            }
+            DocumentTarget::Folder(path) => (
+                path.as_str(),
+                "Serão excluídos todos os textos, arquivos e subpastas desta pasta, inclusive arquivos que não aparecem na lista.",
+                "Excluir pasta",
+            ),
+            DocumentTarget::Local { name, .. } => (
+                name.as_str(),
+                "A cópia nos documentos desta mesa será apagada do disco.",
+                "Excluir arquivo",
+            ),
+        };
+        let heading = format!("Excluir “{name}”?");
+        let Some(confirmed) = confirm(ui.ctx(), t, &heading, detail, action) else {
+            return;
+        };
+        let target = self.deleting_document.take().unwrap();
+        if !confirmed {
+            return;
+        }
+        let result = match target {
+            DocumentTarget::Text(id) => host
+                .table(|table| table.delete_doc(id))
+                .map_err(|e| e.to_string()),
+            DocumentTarget::Folder(path) => host
+                .table(|table| table.delete_document_folder(&path))
+                .map(|(styles, warning)| {
+                    self.files.styles = styles;
+                    self.files
+                        .viewers
+                        .close_matching(&mut self.dock, |folder, _| docs::in_folder(folder, &path));
+                    if let Some(warning) = warning {
+                        self.notice(warning);
+                    }
+                }),
+            DocumentTarget::Local { folder, name } => {
+                let Some(root) = &self.files.root else { return };
+                local::delete_file(root, &folder, &name).map(|()| {
+                    self.files
+                        .viewers
+                        .close_matching(&mut self.dock, |f, n| f == folder && n == name);
+                })
+            }
+        };
+        self.refresh_files();
+        if let Err(error) = result {
+            self.notice(error);
         }
     }
 
@@ -2130,6 +2257,19 @@ mod tests {
             self.frame(Vec::new());
         }
 
+        fn right_click(&mut self, at: Pos2) {
+            self.go(at);
+            for pressed in [true, false] {
+                self.frame(vec![Input::PointerButton {
+                    pos: at,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            self.frame(vec![]);
+        }
+
         fn drag(&mut self, from: Pos2, to: Pos2) {
             self.go(from);
             self.button(true);
@@ -2201,20 +2341,8 @@ mod tests {
         assert_eq!(saved[path].color, Some([0x12, 0x3a, 0xbc]));
         assert_eq!(saved[path].icon, "chest");
         assert_eq!(screen.room.files.styles, saved);
-        let pos = screen.label("Vila / Relíquias");
-        for pressed in [true, false] {
-            screen.frame(vec![
-                Input::PointerMoved(pos),
-                Input::PointerButton {
-                    pos,
-                    button: PointerButton::Secondary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                },
-            ]);
-        }
-        screen.frame(vec![]);
-        screen.frame(vec![]);
+        screen.right_click(screen.label("Vila / Relíquias"));
+        screen.click(screen.label("Personalizar pasta"));
         screen.click(screen.label("Restaurar padrão"));
         screen.click(screen.label("Cancelar"));
         assert_eq!(read(&mut screen.room), saved);
@@ -2225,6 +2353,86 @@ mod tests {
         assert!(read(&mut screen.room).is_empty());
         assert!(file.is_dir());
         assert_eq!(std::fs::read_dir(file).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn document_context_menus_change_access_and_confirm_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let ana = PlayerId([1; 32]);
+        let bia = PlayerId([2; 32]);
+        let (doc, nested, ana_updates, bia_updates) = screen.room.gm(|table| {
+            let invite = table.token();
+            let ana_updates = table.admit(ana, invite, "Ana", 0).unwrap();
+            let bia_updates = table.admit(bia, invite, "Bia", 0).unwrap();
+            let doc = table.new_doc("Pista", "Vila")?;
+            let nested = table.new_doc("Mapa secreto", "Vila/Norte")?;
+            table.set_access(doc, Access::Everyone)?;
+            Ok((doc, nested, ana_updates, bia_updates))
+        });
+        let mut ana_rx = ana_updates.outbox;
+        let mut bia_rx = bia_updates.outbox;
+        while ana_rx.try_recv().is_ok() {}
+        while bia_rx.try_recv().is_ok() {}
+        let root = screen.room.files.root.clone().unwrap();
+        local::create_folder(&root, "Vila/Norte").unwrap();
+        let file = root.join("Vila/Norte/Mapa.pdf");
+        std::fs::write(&file, b"PDF de teste").unwrap();
+        let loose = root.join("Avulso.pdf");
+        std::fs::write(&loose, b"PDF avulso").unwrap();
+        screen.room.refresh_files();
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+
+        screen.right_click(screen.label("Pista"));
+        screen.click(screen.label("Retirar acesso de"));
+        let ana_menu = screen
+            .labels
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "Ana")
+            .unwrap()
+            .1;
+        screen.click(ana_menu);
+        assert_eq!(
+            screen.room.docs.all[&doc].access,
+            Access::Players([bia].into())
+        );
+        assert_eq!(
+            ana_rx.try_recv().unwrap(),
+            moonlight_core::protocol::HostMsg::DocGone(doc)
+        );
+        assert!(bia_rx.try_recv().is_err());
+        assert_eq!(screen.room.docs.all[&nested].access, Access::GmOnly);
+
+        screen.right_click(screen.label("Vila"));
+        screen.click(screen.label("Compartilhar com"));
+        let everyone = screen.label("Todos os jogadores");
+        screen.click(everyone);
+        assert_eq!(screen.room.docs.all[&doc].access, Access::Everyone);
+        assert_eq!(screen.room.docs.all[&nested].access, Access::Everyone);
+
+        screen.right_click(screen.label("Pista"));
+        screen.click(screen.label("Excluir documento…"));
+        assert!(screen.room.docs.all.contains_key(&doc));
+        screen.click(screen.label("Cancelar"));
+        assert!(screen.room.docs.all.contains_key(&doc));
+
+        screen.right_click(screen.label("Vila"));
+        screen.click(screen.label("Excluir pasta…"));
+        assert!(file.exists());
+        screen.label("Excluir “Vila”?");
+        screen.click(screen.label("Excluir pasta"));
+        assert!(!file.exists());
+        assert!(screen.room.docs.all.is_empty());
+        assert!(loose.exists());
+
+        screen.right_click(screen.label("Avulso.pdf"));
+        screen.click(screen.label("Excluir arquivo…"));
+        assert!(loose.exists());
+        screen.click(screen.label("Excluir arquivo"));
+        assert!(!loose.exists());
     }
 
     fn screen(dir: &std::path::Path, rt: &tokio::runtime::Runtime) -> Screen {

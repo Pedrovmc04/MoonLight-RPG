@@ -28,6 +28,12 @@
   destacada e solte. A pasta pode estar fechada. Para tirar o arquivo de uma pasta,
   solte sobre o título "Documentos". Esc cancela o arraste. Durante uma busca, os
   destinos aparecem abaixo dos resultados assim que você começa a arrastar.
+- **Menu dos documentos** — O mestre pode clicar com o botão direito em um texto ou
+  pasta para compartilhar ou retirar o acesso de jogadores. Na pasta, isso vale para
+  os textos que ela e suas subpastas já contêm. Ao retirar uma pessoa de um texto aberto
+  a todos, os outros jogadores já cadastrados mantêm o acesso. Imagens e PDFs importados
+  como arquivos avulsos são locais. O menu também permite excluir textos, arquivos e
+  pastas após confirmação. Excluir uma pasta apaga todo o conteúdo dela.
 - **Documento de texto** — Escreva em Markdown, com imagens e links como `[[A taverna]]`
   ou `[[A taverna|aquele lugar]]`. Cada texto começa privado. O botão ao lado de "Editar"
   escolhe quem lê. "Mostrar a todos" abre uma aba para os jogadores.

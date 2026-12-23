@@ -6,14 +6,14 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, DragAndDrop, Label, Layout, Popup, Rect, RichText, Role, ScrollArea, Sense, Ui,
-    UiBuilder, WidgetInfo, pos2, vec2,
+    self, Align, DragAndDrop, Label, Layout, Popup, Rect, Response, RichText, Role, ScrollArea,
+    Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 use moonlight_core::{
     docs::{self, Doc, DocId, MAX_TITLE},
     folders::{self, documents as local},
     library::Library,
-    model::{Person, PersonId},
+    model::{Person, PersonId, PlayerId},
     sheet::SheetId,
 };
 
@@ -33,6 +33,8 @@ pub enum Click {
     NewDoc,
     NewFolder,
     EditFolder(String),
+    Delete(DocumentTarget),
+    Share(DocumentTarget, Sharing),
     Move {
         item: std::sync::Arc<Moving>,
         to: String,
@@ -44,6 +46,29 @@ pub enum Click {
     NewSheet,
     /// Posição em “Minhas fichas”.
     Bring(usize),
+}
+
+#[derive(Clone)]
+pub enum DocumentTarget {
+    Text(DocId),
+    Folder(String),
+    Local { folder: String, name: String },
+}
+
+impl DocumentTarget {
+    pub fn includes(&self, doc: &Doc) -> bool {
+        match self {
+            Self::Text(id) => *id == doc.id,
+            Self::Folder(folder) => docs::in_folder(&doc.folder, folder),
+            Self::Local { .. } => false,
+        }
+    }
+}
+
+pub enum Sharing {
+    Everyone,
+    Nobody,
+    Player(PlayerId, bool),
 }
 
 /// Carga própria da lateral. Nunca pode ser recebida como ficha ou token no mapa.
@@ -235,7 +260,8 @@ impl Files {
             if dragging {
                 ui.separator();
                 for folder in self.folders(cx.docs) {
-                    let target = folder_row(ui, t, folder, false, self.styles.get(folder), click);
+                    let target =
+                        folder_row(ui, t, cx, folder, false, self.styles.get(folder), click);
                     drop_target(ui, t, target.response.rect, folder, click);
                 }
             }
@@ -258,7 +284,7 @@ impl Files {
             let open = !self.closed.contains(folder);
             let mut target = None;
             if !folder.is_empty() {
-                let row = folder_row(ui, t, folder, open, self.styles.get(folder), click);
+                let row = folder_row(ui, t, cx, folder, open, self.styles.get(folder), click);
                 target = Some(row.response.rect);
                 if row.inner && !dragging {
                     if open {
@@ -402,6 +428,7 @@ impl Files {
                 if ui
                     .push_id(id, |ui| row.show(ui, t, cx.gm.then_some((id, &mut *board))))
                     .inner
+                    .clicked()
                 {
                     *click = Some(Click::Open(Tab::Sheet(id)));
                 }
@@ -426,6 +453,7 @@ fn heading(ui: &mut Ui, name: &str, actions: impl FnOnce(&mut Ui)) -> Rect {
 fn folder_row(
     ui: &mut Ui,
     t: &Tokens,
+    cx: &Context,
     folder: &str,
     open: bool,
     style: Option<&docs::FolderStyle>,
@@ -446,20 +474,23 @@ fn folder_row(
             arrow.center() + vec2(height * 0.85, 0.),
             vec2(height, height),
         );
-        let edit = ui
-            .interact(icon, row.id.with("icon"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        edit.widget_info(|| {
-            WidgetInfo::labeled(Role::Button, true, format!("Personalizar pasta {name}"))
+        let edit = cx.gm.then(|| {
+            let response = ui
+                .interact(icon, row.id.with("icon"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, format!("Personalizar pasta {name}"))
+            });
+            response
         });
-        if row.hovered() || edit.hovered() {
+        let edit_hovered = edit.as_ref().is_some_and(Response::hovered);
+        if row.hovered() || edit_hovered {
             ui.painter().rect_filled(rect, radius::M, t.hover);
         }
-        if edit.hovered() {
+        if edit_hovered {
             ui.painter().rect_filled(icon, radius::M, t.tint);
         }
         focus_ring(ui, t, rect, &row);
-        focus_ring(ui, t, icon, &edit);
         let chevron = if open {
             Icon::ChevronDown
         } else {
@@ -488,14 +519,26 @@ fn folder_row(
                 );
             },
         );
-        if edit.clicked() || edit.secondary_clicked() || row.secondary_clicked() {
-            *click = Some(Click::EditFolder(folder.to_owned()));
+        if let Some(edit) = edit {
+            focus_ring(ui, t, icon, &edit);
+            if edit.clicked() {
+                *click = Some(Click::EditFolder(folder.to_owned()));
+            }
+            for response in [&row, &edit] {
+                response.context_menu(|ui| {
+                    if menu_item(ui, "Personalizar pasta") {
+                        *click = Some(Click::EditFolder(folder.to_owned()));
+                    }
+                    let target = DocumentTarget::Folder(folder.to_owned());
+                    sharing_menu(ui, cx, &target, click);
+                    if menu_item(ui, "Excluir pasta…") {
+                        *click = Some(Click::Delete(target));
+                    }
+                });
+            }
+            edit.on_hover_text("Personalizar ícone e cor");
         }
-        edit.on_hover_text("Personalizar ícone e cor");
-        row.on_hover_text(format!(
-            "{name}\nBotão direito para personalizar o ícone e a cor."
-        ))
-        .clicked()
+        row.on_hover_text(name).clicked()
     })
 }
 
@@ -586,15 +629,23 @@ fn local_row(
         indent,
         alert: false,
     };
-    if ui
+    let response = ui
         .push_id(("local", &path), |ui| row.show(ui, t, None))
-        .inner
-    {
+        .inner;
+    if response.clicked() {
         *click = Some(Click::OpenLocal {
             folder: folder.into(),
             name: name.into(),
         });
     }
+    response.context_menu(|ui| {
+        if menu_item(ui, "Excluir arquivo…") {
+            *click = Some(Click::Delete(DocumentTarget::Local {
+                folder: folder.into(),
+                name: name.into(),
+            }));
+        }
+    });
 }
 
 fn doc_row(
@@ -624,9 +675,60 @@ fn doc_row(
         indent,
         alert: false,
     };
-    if ui.push_id(doc.id, |ui| row.show(ui, t, None)).inner {
+    let response = ui.push_id(doc.id, |ui| row.show(ui, t, None)).inner;
+    if response.clicked() {
         *click = Some(Click::Open(Tab::Doc(doc.id)));
     }
+    if cx.gm {
+        response.context_menu(|ui| {
+            let target = DocumentTarget::Text(doc.id);
+            sharing_menu(ui, cx, &target, click);
+            if menu_item(ui, "Excluir documento…") {
+                *click = Some(Click::Delete(target));
+            }
+        });
+    }
+}
+
+fn menu_item(ui: &mut Ui, label: &str) -> bool {
+    let clicked = ui.button(label).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+fn sharing_menu(ui: &mut Ui, cx: &Context, target: &DocumentTarget, click: &mut Option<Click>) {
+    let docs: Vec<_> = cx
+        .docs
+        .all
+        .values()
+        .filter(|doc| target.includes(doc))
+        .collect();
+    if docs.is_empty() {
+        return;
+    }
+    for (grant, label, all) in [
+        (true, "Compartilhar com", Sharing::Everyone),
+        (false, "Retirar acesso de", Sharing::Nobody),
+    ] {
+        ui.menu_button(label, |ui| {
+            if menu_item(ui, "Todos os jogadores") {
+                *click = Some(Click::Share(target.clone(), all));
+            }
+            for person in cx.people.iter().filter(|p| !p.removed) {
+                let PersonId::Player(id) = person.id else {
+                    continue;
+                };
+                if docs.iter().any(|doc| doc.access.allows(id) != grant)
+                    && menu_item(ui, &person.name)
+                {
+                    *click = Some(Click::Share(target.clone(), Sharing::Player(id, grant)));
+                }
+            }
+        });
+    }
+    ui.separator();
 }
 
 struct Row<'a> {
@@ -641,7 +743,7 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
-    fn show(self, ui: &mut Ui, t: &Tokens, sheet: Option<(SheetId, &mut Board)>) -> bool {
+    fn show(self, ui: &mut Ui, t: &Tokens, sheet: Option<(SheetId, &mut Board)>) -> Response {
         let height = ui.spacing().interact_size.y - space::XS;
         let size = vec2(ui.available_width(), height);
         let sense = if sheet.is_some() || self.source.is_some() {
@@ -671,7 +773,7 @@ impl Row<'_> {
         }
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, self.active, self.label));
         if !ui.is_rect_visible(rect) {
-            return false;
+            return response;
         }
         if self.active || response.hovered() {
             let fill = if self.active { t.tint } else { t.hover };
@@ -741,7 +843,7 @@ impl Row<'_> {
         } else {
             label
         };
-        response.on_hover_text(label).clicked()
+        response.on_hover_text(label)
     }
 }
 

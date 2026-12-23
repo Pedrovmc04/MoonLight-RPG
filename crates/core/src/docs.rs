@@ -126,6 +126,15 @@ pub fn clean_folder(raw: &str) -> Result<String, DocError> {
     Ok(folder)
 }
 
+/// A própria pasta ou uma subpasta, com o separador entre os nomes.
+pub fn in_folder(path: &str, folder: &str) -> bool {
+    !folder.is_empty()
+        && (path == folder
+            || path
+                .strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
 pub fn clean_body(raw: &str) -> Result<String, DocError> {
     let body: String = raw
         .chars()

@@ -106,6 +106,69 @@ pub fn file(root: &Path, folder: &str, name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+pub fn delete_file(root: &Path, folder: &str, name: &str) -> Result<(), String> {
+    let path = file(root, folder, name).map_err(|e| explain(&e))?;
+    fs::remove_file(path).map_err(|e| explain(&e))
+}
+
+pub(crate) struct StagedFolder {
+    original: PathBuf,
+    staging: PathBuf,
+}
+
+impl StagedFolder {
+    pub(crate) fn restore(self) -> Result<(), String> {
+        let saved = self.staging.join("pasta");
+        super::rename(&saved, &self.original).map_err(|e| {
+            format!(
+                "Os arquivos estão em “{}”. {}",
+                saved.display(),
+                explain(&e)
+            )
+        })?;
+        let _ = fs::remove_dir(&self.staging);
+        Ok(())
+    }
+
+    pub(crate) fn discard(self) -> Result<(), String> {
+        fs::remove_dir_all(&self.staging).map_err(|e| {
+            format!(
+                "A pasta saiu da lista, mas sobraram arquivos em “{}”. {}",
+                self.staging.display(),
+                explain(&e)
+            )
+        })
+    }
+}
+
+/// Retira a pasta da lista sem destruir os arquivos antes de gravar o banco.
+pub(crate) fn stage_folder(root: &Path, folder: &str) -> io::Result<Option<StagedFolder>> {
+    if folder.is_empty() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let original = match destination(root, folder, false) {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let canonical_root = fs::canonicalize(root)?;
+    let canonical_folder = fs::canonicalize(&original)?;
+    if canonical_folder.strip_prefix(canonical_root).ok() != Some(Path::new(folder)) {
+        return Ok(None);
+    }
+    let table = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let staging = table.join(format!(
+        ".documentos-excluidos-{:016x}",
+        rand::random::<u64>()
+    ));
+    fs::create_dir(&staging)?;
+    if let Err(e) = super::rename(&original, &staging.join("pasta")) {
+        let _ = fs::remove_dir(&staging);
+        return Err(e);
+    }
+    Ok(Some(StagedFolder { original, staging }))
+}
+
 /// Move dentro da mesma mesa. Reserva o nome antes de renomear para não
 /// substituir um arquivo existente, inclusive se outra janela acabou de criá-lo.
 pub fn move_file(root: &Path, from: &str, name: &str, to: &str) -> Result<(), String> {

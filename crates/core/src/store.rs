@@ -807,9 +807,26 @@ impl Store {
     }
 
     pub fn delete_doc(&mut self, id: DocId) -> Result<()> {
+        self.delete_docs(&[id], None)
+    }
+
+    pub(crate) fn delete_docs(
+        &mut self,
+        ids: &[DocId],
+        styles: Option<&docs::FolderStyles>,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM docs WHERE id = ?1", [id.0 as i64])?;
-        tx.execute("DELETE FROM doc_players WHERE doc = ?1", [id.0 as i64])?;
+        for id in ids {
+            tx.execute("DELETE FROM docs WHERE id = ?1", [id.0 as i64])?;
+            tx.execute("DELETE FROM doc_players WHERE doc = ?1", [id.0 as i64])?;
+        }
+        if let Some(styles) = styles {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('folder_styles', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [json(styles)],
+            )?;
+        }
         Ok(tx.commit()?)
     }
 
