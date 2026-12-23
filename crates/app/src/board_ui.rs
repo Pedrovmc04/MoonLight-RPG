@@ -443,14 +443,20 @@ impl Board {
         }
         match chosen {
             Some(WallKind::Wall) => {
-                let text = "Clique nos cantos e repita o último para terminar. Arraste para uma sala. Alt solta da grade.";
+                let text = "Clique nos cantos e repita o último para terminar. Trace sobre o vão para fechá-lo. Arraste em diagonal para criar uma sala. Alt solta da grade.";
                 ui.add(Label::new(small(text, t)).wrap());
             }
             Some(WallKind::Window) => {
-                ui.label(small("Dois cliques: deixa ver, não deixa passar.", t));
+                ui.label(small(
+                    "Marque as duas pontas sobre a parede. Deixa ver, sem deixar passar.",
+                    t,
+                ));
             }
             Some(WallKind::Door) => {
-                ui.label(small("Dois cliques, um em cada ponta do vão.", t));
+                ui.label(small(
+                    "Clique nas pontas do vão ou arraste sobre a parede.",
+                    t,
+                ));
                 ui.checkbox(&mut self.paint.secret_door, "Secreta");
             }
             None => match self.wall.and_then(|id| self.walls.get(&id)).cloned() {

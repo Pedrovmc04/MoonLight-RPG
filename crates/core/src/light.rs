@@ -90,6 +90,47 @@ impl Wall {
     pub fn distance(&self, at: Pt) -> f64 {
         away((xy(self.a), xy(self.b)), xy(at))
     }
+
+    /// Parte deste trecho coberta pelo traço a–b, na ordem das pontas originais.
+    /// Uma quina em comum ou um cruzamento não substitui nada.
+    pub fn overlap(&self, a: Pt, b: Pt) -> Option<(Pt, Pt)> {
+        let vector = |p: Pt, q: Pt| {
+            (
+                i64::from(q.x) - i64::from(p.x),
+                i64::from(q.y) - i64::from(p.y),
+            )
+        };
+        let (dx, dy) = vector(self.a, self.b);
+        let along = |p| {
+            let (x, y) = vector(self.a, p);
+            dx * x + dy * y
+        };
+        let (lo, hi) = if along(a) <= along(b) { (a, b) } else { (b, a) };
+        let end = along(self.b);
+        if along(hi) <= 0 || along(lo) >= end || along(lo) == along(hi) {
+            return None;
+        }
+
+        // Em diagonais, encaixar no mapa arredonda cada coordenada para um
+        // inteiro. Use a reta mais longa como referência para esse arredondamento.
+        let on_line = |p, q, r| {
+            let (x, y) = vector(p, q);
+            let (u, v) = vector(p, r);
+            2 * (x * v - y * u).abs() < x.abs() + y.abs()
+        };
+        let (p, q, r, s) = if along(hi) - along(lo) > end {
+            (lo, hi, self.a, self.b)
+        } else {
+            (self.a, self.b, lo, hi)
+        };
+        if !on_line(p, q, r) || !on_line(p, q, s) {
+            return None;
+        }
+        Some((
+            if along(lo) <= 0 { self.a } else { lo },
+            if along(hi) >= end { self.b } else { hi },
+        ))
+    }
 }
 
 /// Alcance de uma luz, em décimos de casa a partir do centro.
@@ -434,6 +475,17 @@ mod tests {
             kind,
             false,
         )
+    }
+
+    #[test]
+    fn overlap_accepts_rounded_points_on_a_slope_but_not_a_parallel_wall() {
+        let slope = wall((0, 0), (300, 100), WallKind::Wall);
+        let a = Pt::new(10, 3);
+        let b = Pt::new(290, 97);
+        assert_eq!(slope.overlap(b, a), Some((a, b)));
+        assert_eq!(slope.overlap(Pt::new(0, 1), Pt::new(300, 101)), None);
+        assert_eq!(slope.overlap(slope.b, Pt::new(600, 200)), None);
+        assert_eq!(slope.overlap(Pt::new(0, 100), Pt::new(300, 0)), None);
     }
 
     /// Duas salas separadas por uma parede com uma porta no meio.

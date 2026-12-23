@@ -2780,6 +2780,59 @@ mod tests {
     }
 
     #[test]
+    fn drawing_over_a_wall_replaces_only_the_selected_section() {
+        use moonlight_core::light::WallKind::{Door, Wall, Window};
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut screen = screen(dir.path(), &rt);
+        let scene = screen.room.gm(|t| t.new_scene("Ponte"));
+        let a = Pt::new(980, 770);
+        let b = Pt::new(1820, 1610);
+        screen.room.gm(|t| t.add_walls(scene, &[a, b], Wall, false));
+        for _ in 0..4 {
+            screen.frame(vec![]);
+        }
+        let spot = |screen: &Screen, p| screen.room.board.on_screen(p).unwrap();
+        let left = Pt::new(1190, 980);
+        let right = Pt::new(1610, 1400);
+        let from = spot(&screen, left);
+        let to = spot(&screen, right);
+        screen.room.board.turn_to(Tool::Wall(Some(Door)));
+        screen.frame(vec![]);
+        screen.click(from);
+        screen.click(to);
+        let sections = |screen: &Screen| {
+            let mut walls: Vec<_> = screen
+                .room
+                .board
+                .walls
+                .values()
+                .map(|w| (w.a, w.b, w.kind))
+                .collect();
+            walls.sort_by_key(|(a, b, _)| a.x.min(b.x));
+            walls
+        };
+        assert_eq!(
+            sections(&screen),
+            [(a, left, Wall), (left, right, Door), (right, b, Wall)]
+        );
+        screen.room.board.turn_to(Tool::Wall(Some(Window)));
+        screen.drag(to, from);
+        assert_eq!(
+            sections(&screen),
+            [(a, left, Wall), (right, left, Window), (right, b, Wall)]
+        );
+        screen.room.board.turn_to(Tool::Wall(Some(Wall)));
+        screen.drag(from, to);
+        assert_eq!(
+            sections(&screen),
+            [(a, left, Wall), (left, right, Wall), (right, b, Wall)]
+        );
+        screen.key(egui::Key::Z, Modifiers::COMMAND);
+        assert_eq!(sections(&screen)[1], (right, left, Window));
+    }
+
+    #[test]
     fn using_the_map_with_the_mouse() {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();

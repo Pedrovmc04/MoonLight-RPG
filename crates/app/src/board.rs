@@ -411,21 +411,40 @@ impl Board {
         self.lights.values().rev().find(near).map(|l| l.id)
     }
 
-    /// Onde uma parede começa ou termina: em outra ponta, na grade ou, com Alt, ali mesmo.
+    /// Prioriza as pontas. No meio de uma parede, encaixa na própria linha,
+    /// inclusive nas diagonais que não passam por uma quina da grade.
     fn corner(&self, ui: &Ui, grid: &Grid, at: Pos2, slack: f32) -> Pt {
+        let limit = (grid.side() as f32 * 0.45).min(slack * 1.6);
         let ends = self.walls.values().flat_map(|w| [w.a, w.b]);
         let ends = ends.chain(self.path.first().copied());
-        let near = ends
+        if let Some((p, _)) = ends
             .map(|p| (p, point(p).distance(at)))
-            .filter(|(_, d)| *d <= slack * 1.6)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        match (near, grid.kind) {
-            (Some((p, _)), _) => p,
-            (None, GridKind::Square) if !ui.input(|i| i.modifiers.alt) => {
-                half_snap(grid, whole(at))
-            }
-            _ => whole(at),
+            .filter(|(_, d)| *d <= limit)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            return p;
         }
+        let snapped = if grid.kind == GridKind::Square && !ui.input(|i| i.modifiers.alt) {
+            half_snap(grid, whole(at))
+        } else {
+            whole(at)
+        };
+        if let Some(id) = self.wall_under(at, slack.min(limit)) {
+            let wall = &self.walls[&id];
+            if wall.distance(snapped) > 0.001 {
+                return whole(nearest_on_segment(at, point(wall.a), point(wall.b)));
+            }
+        }
+        snapped
+    }
+
+    /// Arrastar na diagonal sobre um trecho existente o substitui em vez de
+    /// desenhar uma sala retangular. A prévia segue a mesma decisão.
+    fn straight_wall(&self, kind: WallKind, from: Pt, to: Pt) -> bool {
+        kind != WallKind::Wall
+            || from.x == to.x
+            || from.y == to.y
+            || self.walls.values().any(|w| w.overlap(from, to).is_some())
     }
 
     #[cfg(test)]
@@ -962,8 +981,7 @@ impl Board {
             (Drag::Area { from, to }, Tool::Wall(Some(kind))) if from != to => {
                 let id = scene.id;
                 let (a, b) = (Pt::new(to.x, from.y), Pt::new(from.x, to.y));
-                let straight = from.x == to.x || from.y == to.y || kind != WallKind::Wall;
-                let path = if straight {
+                let path = if self.straight_wall(kind, from, to) {
                     vec![from, to]
                 } else {
                     vec![from, a, to, b, from]
@@ -1226,7 +1244,7 @@ impl Board {
             }
             (Some(Drag::Area { from, to }), Tool::Wall(Some(kind))) => {
                 let rect = Rect::from_two_pos(lens.at(point(*from)), lens.at(point(*to)));
-                if kind == WallKind::Wall {
+                if !self.straight_wall(kind, *from, *to) {
                     let stroke = egui::StrokeKind::Middle;
                     lens.painter.rect_stroke(rect, 0.0, edge, stroke);
                 } else {
@@ -1319,9 +1337,13 @@ fn wall_distance(wall: &Wall, at: Pos2) -> f32 {
 }
 
 fn to_segment(at: Pos2, a: Pos2, b: Pos2) -> f32 {
+    at.distance(nearest_on_segment(at, a, b))
+}
+
+fn nearest_on_segment(at: Pos2, a: Pos2, b: Pos2) -> Pos2 {
     let way = b - a;
     let part = (at - a).dot(way) / way.length_sq().max(1e-6);
-    at.distance(a + way * part.clamp(0.0, 1.0))
+    a + way * part.clamp(0.0, 1.0)
 }
 
 #[cfg(test)]

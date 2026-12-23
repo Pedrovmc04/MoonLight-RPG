@@ -346,7 +346,7 @@ impl Table {
 
 /// O que só o mestre muda.
 impl Table {
-    /// Uma parede por trecho do caminho.
+    /// Cada trecho do caminho substitui o que já ocupava a mesma linha.
     pub fn add_walls(
         &mut self,
         scene: SceneId,
@@ -359,31 +359,79 @@ impl Table {
         let new: Vec<Wall> = new
             .map(|p| Wall::new(scene, p[0], p[1], kind, secret))
             .collect();
-        if self.walls_in(scene).count() + new.len() > MAX_WALLS {
-            return Err(SceneError::TooMany.into());
-        }
-        if !new.iter().all(Wall::fits) {
-            return Err(SceneError::BadValue.into());
-        }
-        let ids = new.iter().map(|w| w.id).collect();
-        let edits = new.into_iter().map(|w| Edit::Wall(w.id, None, Some(w)));
-        self.commit(edits.collect(), true)?;
+        let mut ids: Vec<_> = new.iter().map(|w| w.id).collect();
+        self.place_walls(new)?;
+        ids.retain(|id| self.boards.walls.contains_key(id));
         Ok(ids)
     }
 
-    pub fn edit_walls(&mut self, walls: Vec<Wall>) -> Result<()> {
-        let mut edits = Vec::new();
-        for mut wall in walls {
-            let old = self.boards.walls.get(&wall.id).cloned();
-            let old = old.ok_or(SceneError::UnknownWall)?;
+    pub fn edit_walls(&mut self, mut walls: Vec<Wall>) -> Result<()> {
+        for wall in &mut walls {
+            let old = self
+                .boards
+                .walls
+                .get(&wall.id)
+                .ok_or(SceneError::UnknownWall)?;
             wall.scene = old.scene;
             if wall.kind != WallKind::Door {
                 (wall.open, wall.locked, wall.secret) = (false, false, false);
             }
+        }
+        self.place_walls(walls)
+    }
+
+    /// Calcula o resultado antes de gravar. Mesmo ao recortar várias paredes,
+    /// cada ID entra no histórico uma só vez e o gesto inteiro se desfaz junto.
+    fn place_walls(&mut self, walls: Vec<Wall>) -> Result<()> {
+        let mut scenes = BTreeMap::<SceneId, Vec<Wall>>::new();
+        for wall in walls {
             if !wall.fits() {
                 return Err(SceneError::BadValue.into());
             }
-            edits.push(Edit::Wall(wall.id, Some(old), Some(wall)));
+            scenes.entry(wall.scene).or_default().push(wall);
+        }
+        let mut edits = Vec::new();
+        for (scene, strokes) in scenes {
+            let mut result: BTreeMap<_, _> =
+                self.walls_in(scene).map(|w| (w.id, w.clone())).collect();
+            for stroke in strokes {
+                result.remove(&stroke.id);
+                let mut extra = Vec::new();
+                result.retain(|_, old| {
+                    let Some((start, end)) = old.overlap(stroke.a, stroke.b) else {
+                        return true;
+                    };
+                    if start == old.a {
+                        old.a = end;
+                        return old.a != old.b;
+                    }
+                    if end != old.b {
+                        extra.push(Wall {
+                            id: WallId::random(),
+                            a: end,
+                            ..old.clone()
+                        });
+                    }
+                    old.b = start;
+                    true
+                });
+                result.extend(extra.into_iter().map(|w| (w.id, w)));
+                result.insert(stroke.id, stroke);
+            }
+            if result.len() > MAX_WALLS {
+                return Err(SceneError::TooMany.into());
+            }
+            for old in self.walls_in(scene) {
+                let new = result.remove(&old.id);
+                if new.as_ref() != Some(old) {
+                    edits.push(Edit::Wall(old.id, Some(old.clone()), new));
+                }
+            }
+            edits.extend(
+                result
+                    .into_iter()
+                    .map(|(id, wall)| Edit::Wall(id, None, Some(wall))),
+            );
         }
         self.commit(edits, true)
     }
@@ -452,6 +500,113 @@ mod tests {
 
     fn pt(x: i32, y: i32) -> Pt {
         Pt::new(x, y)
+    }
+
+    #[test]
+    fn replacing_wall_sections_changes_passage_and_undo_restores_each_gesture() {
+        let (mut t, _rx, _dir) = table();
+        let scene = t.new_scene("Muralha").unwrap();
+        let mut place = t.scene(scene).unwrap().clone();
+        place.vision = true;
+        t.edit_scene(place.clone()).unwrap();
+        let at = |y| pt(600, y);
+        t.add_walls(scene, &[at(0), at(600)], WallKind::Wall, false)
+            .unwrap();
+        let solid = t.boards.walls.clone();
+        let door = t
+            .add_walls(scene, &[at(360), at(240)], WallKind::Door, true)
+            .unwrap()[0];
+        assert_eq!(t.walls_in(scene).count(), 3);
+        assert!(t.boards.walls[&door].secret);
+        t.use_door(PersonId::Gm, door).unwrap();
+        let blocked = |t: &Table, y| t.walled(&place, pt(510, y), pt(690, y));
+        assert!(!blocked(&t, 300));
+        assert!(blocked(&t, 100) && blocked(&t, 500));
+        let opened = t.boards.walls.clone();
+
+        t.add_walls(scene, &[at(240), at(360)], WallKind::Window, false)
+            .unwrap();
+        assert!(blocked(&t, 300));
+        assert!(
+            !t.walls_in(scene)
+                .any(|w| w.stops_sight() && w.crosses(pt(510, 300), pt(690, 300)))
+        );
+        assert!(!t.boards.walls.contains_key(&door));
+        let window = t.boards.walls.clone();
+        t.add_walls(scene, &[at(150), at(480)], WallKind::Wall, false)
+            .unwrap();
+        assert_eq!(t.walls_in(scene).count(), 3);
+        assert!(t.walls_in(scene).all(|w| w.kind == WallKind::Wall));
+        let closed = t.boards.walls.clone();
+        assert_eq!(Boards::load(&t.store).unwrap().walls, closed);
+        t.undo().unwrap();
+        assert_eq!(t.boards.walls, window);
+        t.redo().unwrap();
+        assert_eq!(t.boards.walls, closed);
+        t.undo().unwrap();
+        t.undo().unwrap();
+        assert_eq!(t.boards.walls, opened);
+        t.undo().unwrap();
+        t.undo().unwrap();
+        assert_eq!(t.boards.walls, solid);
+    }
+
+    #[test]
+    fn diagonal_replacement_keeps_door_settings_crossings_and_other_scenes() {
+        let (mut t, _rx, _dir) = table();
+        let a = pt(100, 500);
+        let b = pt(500, 100);
+        let other = t.new_scene("Outra").unwrap();
+        let untouched = t.add_walls(other, &[a, b], WallKind::Wall, false).unwrap()[0];
+        let scene = t.new_scene("Ponte").unwrap();
+        let crossing = t
+            .add_walls(scene, &[pt(100, 100), pt(500, 500)], WallKind::Wall, false)
+            .unwrap()[0];
+        let id = t.add_walls(scene, &[a, b], WallKind::Door, true).unwrap()[0];
+        let mut door = t.boards.walls[&id].clone();
+        door.locked = true;
+        t.edit_walls(vec![door]).unwrap();
+        let left = pt(200, 400);
+        let right = pt(400, 200);
+        t.add_walls(scene, &[right, left], WallKind::Wall, false)
+            .unwrap();
+        let doors: Vec<_> = t
+            .walls_in(scene)
+            .filter(|w| w.kind == WallKind::Door)
+            .collect();
+        assert_eq!(doors.len(), 2);
+        assert!(doors.iter().all(|w| w.secret && w.locked && !w.open));
+        assert!(doors.iter().any(|w| (w.a, w.b) == (a, left)));
+        assert!(doors.iter().any(|w| (w.a, w.b) == (right, b)));
+        assert_eq!(t.boards.walls[&crossing].a, pt(100, 100));
+        assert_eq!(t.boards.walls[&crossing].b, pt(500, 500));
+        assert_eq!(t.boards.walls[&untouched].b, b);
+        t.add_walls(scene, &[a, b], WallKind::Window, false)
+            .unwrap();
+        assert_eq!(t.walls_in(scene).count(), 2);
+        assert!(t.boards.walls.contains_key(&crossing));
+    }
+
+    #[test]
+    fn a_single_stroke_can_replace_several_walls_without_covering_the_corners() {
+        let (mut t, _rx, _dir) = table();
+        let id = t.new_scene("Corredor").unwrap();
+        let x = |v| pt(v, 200);
+        t.add_walls(
+            id,
+            &[x(0), x(100), x(200), x(300), pt(300, 400)],
+            WallKind::Wall,
+            false,
+        )
+        .unwrap();
+        let before = t.boards.walls.clone();
+        t.add_walls(id, &[x(350), x(50)], WallKind::Door, false)
+            .unwrap();
+        assert_eq!(t.walls_in(id).count(), 3);
+        assert!(t.walls_in(id).any(|w| w.a == x(0) && w.b == x(50)));
+        assert!(t.walls_in(id).any(|w| w.a == x(300) && w.b == pt(300, 400)));
+        t.undo().unwrap();
+        assert_eq!(t.boards.walls, before);
     }
 
     /// Mapa de 1200 por 600: vermelho à esquerda, azul à direita, com uma parede entre
