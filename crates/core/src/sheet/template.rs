@@ -1160,7 +1160,6 @@ mod tests {
     fn the_file_survives_the_editor() {
         for source in [
             include_str!("../../../../assets/modelos/quinta-edicao-2024.json"),
-            include_str!("../../../../assets/modelos/lume.json"),
             include_str!("../../../../assets/modelos/exemplo-minimo.json"),
         ] {
             let raw = RawTemplate::read(source).unwrap();

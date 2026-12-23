@@ -955,7 +955,7 @@ mod tests {
         let live = Connection::open(&path).unwrap();
         live.pragma_update(None, "journal_mode", "WAL").unwrap();
         live.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        live.execute("INSERT INTO meta VALUES ('system', 'lume')", [])
+        live.execute("INSERT INTO meta VALUES ('system', 'exemplo-minimo')", [])
             .unwrap();
         // Como depois de o programa cair: o auxiliar ficou para trás.
         let crashed = rooms.join("caiu.mlroom");
@@ -967,7 +967,7 @@ mod tests {
         let mut place = pc.place();
         assert!(place.bring(&[pc.config()], |_, _| {}).unwrap().is_empty());
         let copy = Store::open(&place.folders().rooms().join("Mina.mlroom")).unwrap();
-        assert_eq!(copy.system().unwrap().as_deref(), Some("lume"));
+        assert_eq!(copy.system().unwrap().as_deref(), Some("exemplo-minimo"));
     }
 
     /// Outro programa segura o arquivo sem dividir, como um antivírus ou o OneDrive.
@@ -1129,7 +1129,7 @@ mod tests {
     fn a_room_is_one_file_and_conflict_copies_are_noticed() {
         let dir = tempdir().unwrap();
         let store = Store::create(dir.path(), "Mina").unwrap();
-        store.set_system("lume").unwrap();
+        store.set_system("exemplo-minimo").unwrap();
         let room = store.path().to_owned();
         // Com a sala aberta, o arquivo sozinho já tem tudo: é o que a nuvem leva.
         let conflict = dir.path().join("Mina-PC-DA-SALA.mlroom");
@@ -1143,7 +1143,7 @@ mod tests {
             names(dir.path())
         );
         let copy = Store::open(&conflict).unwrap();
-        assert_eq!(copy.system().unwrap().as_deref(), Some("lume"));
+        assert_eq!(copy.system().unwrap().as_deref(), Some("exemplo-minimo"));
         drop(copy);
         let rooms = list_rooms(dir.path()).unwrap();
         assert_eq!(twins(&rooms).len(), 1);

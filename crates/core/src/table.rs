@@ -1521,6 +1521,10 @@ mod tests {
     #[test]
     fn a_sheet_changes_template_and_its_owner_gets_both() {
         let (mut t, _rx, _dir) = table();
+        let example =
+            Template::parse(include_str!("../../../assets/modelos/exemplo-minimo.json")).unwrap();
+        let target = example.id.clone();
+        Arc::make_mut(&mut t.catalog).add(example);
         let mut ana = join(&mut t, ANA, "Ana");
         let id = new_sheet(&mut t, PersonId::Gm, Some(ANA));
         let from = t.sheets[&id].sheet.template.id.clone();
@@ -1528,16 +1532,16 @@ mod tests {
         assert!(t.move_sheet(id, "não existe").is_err());
         drain(&mut ana);
 
-        assert!(t.lost_in_template(id, "lume").is_some());
-        t.move_sheet(id, "lume").unwrap();
+        assert!(t.lost_in_template(id, &target).is_some());
+        t.move_sheet(id, &target).unwrap();
         let seen = drain(&mut ana);
         let template = seen.iter().position(|m| matches!(m, HostMsg::Template(_)));
         let sheet = seen
             .iter()
-            .position(|m| matches!(m, HostMsg::Sheet(s) if s.template.id == "lume"));
+            .position(|m| matches!(m, HostMsg::Sheet(s) if s.template.id == target));
         assert!(template.unwrap() < sheet.unwrap());
         assert_eq!(t.sheets[&id].owner, Some(ANA));
-        let roll = RollRef::Field("corpo".into());
+        let roll = RollRef::Field("correr".into());
         let mode = Mode::Normal;
         t.roll_sheet(PersonId::Player(ANA), id, &roll, mode, false)
             .unwrap();

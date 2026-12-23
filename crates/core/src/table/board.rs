@@ -2225,23 +2225,54 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_fight_in_the_second_system() {
+    fn a_whole_fight_with_custom_initiative() {
         let (mut t, _rx, _dir) = table();
+        let template = Template::parse(
+            r#"{
+                "formato": 2,
+                "id": "combate-teste",
+                "versao": 1,
+                "nome": "Combate de teste",
+                "combate": {
+                    "iniciativa": "iniciativa",
+                    "ordem": "menor",
+                    "cada_rodada": true,
+                    "desempate": "agilidade",
+                    "criatura": "1d10 - {iniciativa}",
+                    "vida": "pv",
+                    "vida_temp": "pv_temp"
+                },
+                "secoes": [{
+                    "nome": "Combate",
+                    "campos": [
+                        {"id": "agilidade", "nome": "Agilidade", "tipo": "numero"},
+                        {"id": "vigor", "nome": "Vigor", "tipo": "numero"},
+                        {"id": "pv_max", "nome": "PV máximo", "tipo": "calculo", "formula": "8 + 3 * vigor"},
+                        {"id": "pv", "nome": "PV", "tipo": "numero", "maximo": "pv_max"},
+                        {"id": "pv_temp", "nome": "PV temporários", "tipo": "numero"},
+                        {"id": "iniciativa", "nome": "Iniciativa", "tipo": "calculo", "formula": "agilidade", "rolagem": "1d10 - {iniciativa}"}
+                    ]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let reference = template.reference();
+        Arc::make_mut(&mut t.catalog).add(template);
         let ana = join(&mut t, ANA, "Ana");
         let scene = t.new_scene("Covil").unwrap();
-        t.set_system("lume").unwrap();
+        t.set_system(&reference.id).unwrap();
         assert!(t.set_system("nada").is_err());
         let rules = t.rules();
         assert!(rules.low_first && rules.each_round);
         assert!(!rules.conditions.iter().any(|c| c == "Enfeitiçado"));
         let new = Action::NewSheet {
-            template: t.catalog.latest("lume").unwrap().reference(),
+            template: reference,
             name: "Íris".into(),
             owner: Some(ANA),
         };
         t.act(PersonId::Gm, new).unwrap();
         let sheet = *t.sheets.keys().next().unwrap();
-        for (field, value) in [("agilidade", 4), ("corpo", 3), ("folego", 17)] {
+        for (field, value) in [("agilidade", 4), ("vigor", 3), ("pv", 17)] {
             let change = Change::Field {
                 field: field.into(),
                 value: Value::Number(value),
@@ -2258,7 +2289,7 @@ mod tests {
         assert_eq!(
             (life(&t).now, life(&t).max),
             (17, 17),
-            "8 + 3 por ponto de Corpo"
+            "8 + 3 por ponto de Vigor"
         );
         t.join_combat(scene, &[wolves[0], hero, wolves[1]]).unwrap();
         assert_eq!(t.modifier(t.find_token(hero).unwrap()), 4);
@@ -2272,7 +2303,7 @@ mod tests {
         });
         let exprs: Vec<_> = exprs.collect();
         assert!(
-            exprs.contains(&("1d10-4".into(), "Íris: Prontidão".into())),
+            exprs.contains(&("1d10-4".into(), "Íris: Iniciativa".into())),
             "{exprs:?}"
         );
         assert!(
@@ -2304,7 +2335,7 @@ mod tests {
         // Rodada nova: os lobos já rolaram; falta ela.
         let now = combat(&t);
         assert_eq!((now.round, now.turn, now.waiting), (2, None, true));
-        assert_eq!(now.label, "Prontidão");
+        assert_eq!(now.label, "Iniciativa");
         let c = t.boards.combat.clone().unwrap();
         for f in &c.fighters {
             assert_eq!(f.initiative.is_none(), f.token == hero);
@@ -2315,9 +2346,9 @@ mod tests {
         assert!(combat(&t).turn.is_some());
         t.undo().unwrap();
         assert!(combat(&t).waiting);
-        // O dano passa antes pelo Amparo.
+        // O dano passa antes pelos PV temporários.
         let change = Change::Field {
-            field: "amparo".into(),
+            field: "pv_temp".into(),
             value: Value::Number(3),
         };
         t.act(PersonId::Gm, Action::EditSheet { sheet, change })

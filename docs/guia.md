@@ -50,8 +50,8 @@
   baralhos. Em um resultado de tabela, `{2d6}` vira uma rolagem. As cartas da mão só
   aparecem para o dono; para o mestre, só a quantidade.
 - **Sistema da mesa:** na aba "Modelos de ficha", o mestre escolhe o sistema. Ele decide a
-  iniciativa, as condições e o modelo das fichas novas. O programa traz a quinta edição de
-  2024 e o Lume, um sistema original e curto.
+  iniciativa, as condições e o modelo das fichas novas. O programa traz o modelo da
+  quinta edição de 2024.
 - **Monstros e magias:** 330 monstros e 339 magias do SRD 5.2.1, em inglês, como no original.
 - **Minhas fichas:** a ficha do jogador também fica no computador dele. O que ele mudar fora
   da sala aparece para o mestre aceitar ou recusar. Em outra mesa, entra uma cópia.

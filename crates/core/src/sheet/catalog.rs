@@ -6,7 +6,6 @@ use super::{TemplateRef, template::MAX_BYTES, template::Template};
 
 /// A ficha da quinta edição também é um arquivo de dados, igual aos da pasta.
 const FIFTH_EDITION: &str = include_str!("../../../../assets/modelos/quinta-edicao-2024.json");
-const LUME: &str = include_str!("../../../../assets/modelos/lume.json");
 /// Sistema das salas que nunca escolheram um.
 pub const FIRST_SYSTEM: &str = "quinta-edicao-2024";
 const MAX_FILES: usize = 100;
@@ -21,9 +20,7 @@ pub struct Catalog {
 impl Catalog {
     pub fn built_in() -> Self {
         let mut catalog = Self::default();
-        for source in [FIFTH_EDITION, LUME] {
-            catalog.add(Template::parse(source).expect("os modelos embutidos são testados"));
-        }
+        catalog.add(Template::parse(FIFTH_EDITION).expect("o modelo embutido é testado"));
         catalog
     }
 

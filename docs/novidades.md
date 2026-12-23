@@ -10,7 +10,6 @@
 - **Som:** músicas e efeitos tocam em sincronia, e cada pessoa escolhe o seu volume.
 - **Sorteios:** tabelas, macros em botões e baralhos com mão secreta.
 - **Editor de modelos de ficha:** crie o seu sistema sem programar, com prévia.
-- **Lume:** um segundo sistema, original e curto, com iniciativa própria.
 - **Mapas:** tirar um mapa pede confirmação, dá para desfazer a remoção de um mapa ou de uma cena, e os tokens se encaixam quando a grade muda.
 - **Conexão:** corrigida a falha ao reabrir a sala logo depois de fechar.
 

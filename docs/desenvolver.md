@@ -5,9 +5,8 @@
   Cores, medidas e textos ficam em `design.rs`; ícones, em `icons.rs`.
 - `assets/fontes`: Grenze e Atkinson Hyperlegible, de github.com/google/fonts, com as
   licenças OFL. Para trocar, mude os arquivos e os nomes em `fonts.rs` e `build.rs`.
-- `assets/modelos`: a ficha das regras de 2024, feita só com o SRD 5.2.1 (o crédito fica em
-  Configurações, Sobre), o
-  Lume, um sistema original e completo, e um sistema mínimo, usado nos testes.
+- `assets/modelos`: a ficha da quinta edição de 2024, baseada no SRD 5.2.1 (o crédito
+  fica em Configurações, Sobre), e um modelo mínimo usado nos testes.
 - `assets/srd-5.2.1.json`: monstros e magias extraídos do SRD 5.2.1, sob CC-BY-4.0. O texto foi
   reorganizado em campos, sem mudar as regras. O crédito fica em Configurações, Sobre.
 - `assets/marca`: `moonlight.ico` e `simbolo-app-512.png`. O `build.rs` embute os dois

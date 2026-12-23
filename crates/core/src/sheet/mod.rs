@@ -950,7 +950,9 @@ mod tests {
         std::fs::write(dir.path().join("a.json"), &t.source).unwrap();
         std::fs::write(dir.path().join("b.json"), "{}").unwrap();
         let catalog = Catalog::load(dir.path());
-        assert_eq!(catalog.newest().len(), 3);
+        let newest = catalog.newest();
+        let ids: Vec<_> = newest.iter().map(|template| template.id.as_str()).collect();
+        assert_eq!(ids, ["exemplo-minimo", "quinta-edicao-2024"]);
         assert_eq!(catalog.problems.len(), 1);
         std::fs::write(
             dir.path().join("c.json"),
@@ -958,8 +960,7 @@ mod tests {
         )
         .unwrap();
         let catalog = Catalog::load(dir.path());
-        let versions: Vec<_> = catalog.newest().iter().map(|t| t.version).collect();
-        assert_eq!(versions, [2, 1, 2]);
+        assert_eq!(catalog.latest(&t.id).unwrap().version, 2);
         assert!(
             catalog.get(&t.reference()).is_some(),
             "a versão antiga continua servindo"
